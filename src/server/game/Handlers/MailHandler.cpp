@@ -293,8 +293,6 @@ void WorldSession::HandleSendMail(WorldPackets::Mail::SendMail& sendMail)
         player->ModifyMoney(-reqmoney);
         player->UpdateCriteria(CriteriaType::MoneySpentOnPostage, cost);
 
-        bool needItemDelay = false;
-
         MailDraft draft(mailInfo.Subject, mailInfo.Body);
 
         CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
@@ -324,9 +322,6 @@ void WorldSession::HandleSendMail(WorldPackets::Mail::SendMail& sendMail)
 
                     draft.AddItem(item);
                 }
-
-                // if item send to character at another account, then apply item delivery delay
-                needItemDelay = player->GetSession()->GetAccountId() != receiverAccountId;
             }
 
             if (log && mailInfo.SendMoney > 0)
@@ -336,10 +331,10 @@ void WorldSession::HandleSendMail(WorldPackets::Mail::SendMail& sendMail)
             }
         }
 
-        // Classic 1.60 (vanilla, VMaNGOS): mail carrying items or money arrives after the delivery delay (one hour) whoever it is
-        // sent to, also between your own characters and guild members; text-only mail arrives instantly
-        (void)needItemDelay;
-        uint32 deliver_delay = (!mailInfo.Attachments.empty() || mailInfo.SendMoney > 0) ? sWorld->getIntConfig(CONFIG_MAIL_DELIVERY_DELAY) : 0;
+        // Mail between characters on the same game account arrives immediately, including items and gold.
+        bool const hasItemsOrMoney = !mailInfo.Attachments.empty() || mailInfo.SendMoney > 0;
+        bool const sameAccount = GetAccountId() == receiverAccountId;
+        uint32 const deliver_delay = hasItemsOrMoney && !sameAccount ? sWorld->getIntConfig(CONFIG_MAIL_DELIVERY_DELAY) : 0;
 
         // don't ask for COD if there are no items
         if (mailInfo.Attachments.empty())
