@@ -65,6 +65,8 @@ inline std::string Squeeze(std::string_view s)
 
 } // namespace detail
 
+inline constexpr std::uint32_t MaxOrderItems = 20;
+
 // `text` is the whole order, starting with the word "craft": "craft list" | "craft |hitem:2996::::|h[Bolt of Linen Cloth]|h x5" |
 // "craft linen bandage 5". Case-insensitive. The count is the first or the last word ("x5", "5x" or "5"), clamped to 1..max_count.
 // Kind::None when the first word is not "craft" or nothing was asked for.

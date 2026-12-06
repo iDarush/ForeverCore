@@ -85,6 +85,23 @@ TEST_CASE("Questions and greetings", "[ClassicChannelTalk]")
     REQUIRE(Parse("lol").kind == Kind::None);
 }
 
+TEST_CASE("Looking for a crafter requires a linked item", "[ClassicChannelTalk]")
+{
+    Ask const a = Parse("LF craft |cffffffff|Hitem:41599::::::::|h[Frostweave Bag]|h|r");
+    REQUIRE(a.kind == Kind::LookingForCraft);
+    REQUIRE(a.item_entry == 41599);
+    REQUIRE(a.craft_count == 1);
+
+    Ask const counted = Parse("  lf\tcraft |cnIQ2:|Hitem:41599::::::::|h[Frostweave Bag]|h|r x4");
+    REQUIRE(counted.kind == Kind::LookingForCraft);
+    REQUIRE(counted.item_entry == 41599);
+    REQUIRE(counted.craft_count == 4);
+
+    REQUIRE(Parse("lf craft Frostweave Bag").kind == Kind::None);
+    REQUIRE(Parse("lf craft tank").kind == Kind::None);
+    REQUIRE(Parse("lf crafting |Hitem:41599::::::::|h[Frostweave Bag]|h").kind != Kind::LookingForCraft);
+}
+
 TEST_CASE("A line with an unfilled placeholder is never said", "[ClassicChannelTalk]")
 {
     REQUIRE(HasUnfilledPlaceholder("So, the <subzone> is a piece of cake"));

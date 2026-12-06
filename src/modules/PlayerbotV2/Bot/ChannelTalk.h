@@ -16,11 +16,12 @@
 #include <vector>
 
 #include "TradeTalk.h"
+#include "PlayerCraftOrder.h"
 
 namespace Playerbot::V2::ChannelTalk
 {
 
-enum class Kind : std::uint8_t { None, LookingForMore, LookingForGroup, WantToBuy, Question, Greeting };
+enum class Kind : std::uint8_t { None, LookingForMore, LookingForGroup, WantToBuy, LookingForCraft, Question, Greeting };
 
 enum RoleBits : std::uint8_t { kTank = 1, kHealer = 2, kDps = 4 };
 
@@ -43,8 +44,9 @@ struct Ask
     Kind kind = Kind::None;
     std::uint8_t roles = 0;          // LookingForMore: the places wanted; LookingForGroup: the role the player says he plays
     int dungeon = kNoDungeon;        // index into kDungeons
-    std::uint32_t item_entry = 0;    // WantToBuy with an item link
+    std::uint32_t item_entry = 0;    // WantToBuy or LookingForCraft with an item link
     std::string item_name;           // WantToBuy: the link's name or the words after "wtb", lower-case
+    std::uint32_t craft_count = 1;
 };
 
 inline std::string Lower(std::string s)
@@ -179,6 +181,28 @@ inline bool IsLfmWord(std::string const& x)
 inline Ask Parse(std::string const& raw)
 {
     Ask a;
+    std::string_view const line(raw);
+    auto const first = line.find_first_not_of(" \t");
+    if (first == std::string_view::npos)
+        return a;
+    auto const after_lf = line.find_first_of(" \t", first);
+    if (after_lf != std::string_view::npos && Lower(std::string(line.substr(first, after_lf - first))) == "lf")
+    {
+        auto const craft = line.find_first_not_of(" \t", after_lf);
+        if (craft != std::string_view::npos && Lower(std::string(line.substr(craft, 5))) == "craft" &&
+            (craft + 5 == line.size() || line[craft + 5] == ' ' || line[craft + 5] == '\t'))
+        {
+            auto const request = PlayerCraft::ParseRequest(line.substr(craft), PlayerCraft::MaxOrderItems);
+            if (request.item_entry)
+            {
+                a.kind = Kind::LookingForCraft;
+                a.item_entry = request.item_entry;
+                a.craft_count = request.count;
+            }
+            return a;
+        }
+    }
+
     std::uint32_t entry = 0;
     std::string link_name;
     std::string const lower = TradeTalk::FoldRussian(Lower(StripLinks(raw, entry, link_name)));

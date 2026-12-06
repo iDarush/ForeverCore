@@ -36,7 +36,6 @@ namespace {
 
 namespace pc = ::Playerbot::V2::PlayerCraft;
 
-constexpr std::uint32_t kMaxItems = 20;            // per order (fits one mail stack of most crafts)
 constexpr std::uint32_t kMaxListed = 12;
 constexpr std::uint32_t kCastGapMs = 2500;         // between two casts, long enough for a profession cast to finish and report
 constexpr std::uint32_t kOrderDeadlineMs = 10u * 60u * 1000u;
@@ -119,7 +118,7 @@ std::uint32_t CastsPossible(Player const* bot, SpellInfo const* si)
 }
 
 // Every item the bot can make with a recipe it knows.
-std::vector<pc::Option> Options(Player const* bot)
+std::vector<pc::Option> Options(Player const* bot, std::uint32_t item = 0)
 {
     std::vector<pc::Option> out;
     BotId const id = bot->GetGUID().GetCounter();
@@ -138,6 +137,8 @@ std::vector<pc::Option> Options(Player const* bot)
             ItemTemplate const* t = sObjectMgr->GetItemTemplate(eff.ItemType);
             if (!t)
                 continue;
+            if (item && eff.ItemType != item)
+                break;
             pc::Option o;
             o.spell = spell;
             o.item = eff.ItemType;
@@ -223,9 +224,41 @@ void Finish(Job const& j, Player const* bot, std::string const& text)
 
 } // namespace
 
+std::optional<std::uint32_t> Quote(Player* bot, std::uint32_t item, std::uint32_t count)
+{
+    for (Job const& job : g_jobs)
+        if (job.bot == bot->GetGUID().GetCounter())
+            return std::nullopt;
+
+    ItemTemplate const* t = sObjectMgr->GetItemTemplate(item);
+    if (!t || BindsWhenMade(t))
+        return std::nullopt;
+
+    std::vector<pc::Option> const opts = Options(bot, item);
+    pc::Request req;
+    req.item_entry = item;
+    int const idx = pc::Match(req, opts);
+    if (idx < 0)
+        return std::nullopt;
+
+    pc::Option const& o = opts[std::size_t(idx)];
+    auto const carried = bot->GetItemCount(item, false);
+    auto const room = pc::CarryRoom(t->GetMaxCount(), carried);
+    auto const casts = CastsPossible(bot, sSpellMgr->GetSpellInfo(o.spell, DIFFICULTY_NONE));
+    pc::Plan const plan = pc::PlanOrder({ count, o.yield, pc::MaxOrderItems, casts, room });
+    if (plan.refusal && std::string_view(plan.refusal) != "no_reagents")
+        return std::nullopt;
+
+    ItemPosCountVec dest;
+    if (bot->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, item, o.yield) != EQUIP_ERR_OK)
+        return std::nullopt;
+
+    return plan.items;
+}
+
 bool Order(Player* requester, Player* bot, std::string const& text)
 {
-    pc::Request const req = pc::ParseRequest(text, kMaxItems);
+    pc::Request const req = pc::ParseRequest(text, pc::MaxOrderItems);
     if (req.type == pc::Kind::None)
         return false;
     std::string const to = requester->GetName();
@@ -243,7 +276,7 @@ bool Order(Player* requester, Player* bot, std::string const& text)
             if (listed >= kMaxListed)
                 continue;
             ItemTemplate const* t = sObjectMgr->GetItemTemplate(o.item);
-            Say(bot, to, fmt::format("I can make {} (up to {} now)", t ? ItemLink(t) : std::string("?"), std::min(CastsPossible(bot, si) * o.yield, kMaxItems)));
+            Say(bot, to, fmt::format("I can make {} (up to {} now)", t ? ItemLink(t) : std::string("?"), std::min(CastsPossible(bot, si) * o.yield, pc::MaxOrderItems)));
             ++listed;
         }
         if (total == 0)
@@ -280,7 +313,7 @@ bool Order(Player* requester, Player* bot, std::string const& text)
         }
 
     std::uint32_t const carried = bot->GetItemCount(o.item, false);
-    pc::Plan const plan = pc::PlanOrder({ req.count, o.yield, kMaxItems, CastsPossible(bot, si), pc::CarryRoom(t->GetMaxCount(), carried) });
+    pc::Plan const plan = pc::PlanOrder({ req.count, o.yield, pc::MaxOrderItems, CastsPossible(bot, si), pc::CarryRoom(t->GetMaxCount(), carried) });
     if (plan.refusal)
     {
         if (std::string_view(plan.refusal) == "already_carried")

@@ -12,6 +12,8 @@
 #include "ClassTables.h"
 #include "../Api/ClassicSpec.h"
 #include "../Fleet/BotPopulationManager.h"
+#include "../Fleet/OwnerRegistry.h"
+#include "../Fleet/PlayerCraftOrders.h"
 #include "../LfgBotFill.h"
 #include "../Services.h"
 #include "../Threading/IntentQueue.h"
@@ -20,11 +22,14 @@
 #include "Channel.h"
 #include "DB2Stores.h"
 #include "GameTime.h"
+#include "Group.h"
 #include "Log.h"
 #include "Map.h"
 #include "ObjectAccessor.h"
 #include "Player.h"
 #include "Random.h"
+#include "SocialMgr.h"
+#include "World.h"
 #include "WorldSession.h"
 
 #include <algorithm>
@@ -229,6 +234,59 @@ void AnswerWtb(Player* sender, CT::Ask const& a, std::vector<Cand> const& reader
     }
 }
 
+void AnswerCraft(Player* sender, CT::Ask const& a, std::vector<Cand> const& readers, uint32 now)
+{
+    if (Group const* group = sender->GetGroup(); group && (group->IsFull() || !group->IsLeader(sender->GetGUID())))
+        return;
+    if (Group const* invite = sender->GetGroupInvite(); invite && !invite->IsLeader(sender->GetGUID()))
+        return;
+
+    WorldSession const* session = sender->GetSession();
+    bool const gm = session->GetSecurity() >= SEC_GAMEMASTER;
+    bool const privileged = gm || !Services::Owners().BotsOwnedBy(session->GetAccountId()).empty();
+    Cand const* chosen = nullptr;
+    uint32 quantity = 0;
+    for (Cand const& c : readers)
+    {
+        if (c.bot->GetGroupInvite() || Services::Owners().GetOwner(c.id).account_id != 0)
+            continue;
+        PlayerSocial* social = c.bot->GetSocial();
+        bool const friend_ = social->HasFriend(sender->GetGUID());
+        bool const guildmate = c.bot->GetGuildId() != 0 && c.bot->GetGuildId() == sender->GetGuildId();
+        if (social->HasIgnore(sender->GetGUID(), session->GetAccountGUID()) ||
+            (!friend_ && sender->GetLevel() < sWorld->getIntConfig(CONFIG_PARTY_LEVEL_REQ)) ||
+            !InvitePolicy::Accepts(Services::Config().accept_invites_from(), { true, false, gm, friend_, guildmate, false }) ||
+            (Services::Config().behavior_polite_world_bots() && !privileged && int32(sender->GetLevel()) > int32(c.bot->GetLevel()) + 5))
+            continue;
+
+        auto const quote = PlayerCraftOrders::Quote(c.bot, a.item_entry, a.craft_count);
+        if (!quote)
+            continue;
+
+        uint32 const filled = std::min(*quote, a.craft_count);
+        bool const local = c.bot->GetZoneId() == sender->GetZoneId();
+        if (!chosen || filled > std::min(quantity, a.craft_count) ||
+            (filled == std::min(quantity, a.craft_count) && local && chosen->bot->GetZoneId() != sender->GetZoneId()))
+        {
+            chosen = &c;
+            quantity = *quote;
+        }
+        if (local && filled == a.craft_count)
+            break;
+    }
+
+    if (!chosen)
+        return;
+
+    std::string line = quantity >= a.craft_count ? "I can craft that."
+        : quantity ? "I can make " + std::to_string(quantity) + " with what I have."
+                   : "I know that recipe, but I'll need reagents.";
+    line += " Invite me, then whisper me your craft order.";
+    TC_LOG_INFO("playerbot.v2", "[channel] lf craft {} -> {}: item {}, quantity {}", chosen->bot->GetName(),
+        sender->GetName(), a.item_entry, quantity);
+    Whisper(chosen->id, sender->GetName(), std::move(line), now);
+}
+
 bool TakeChannelSlot(uint64 key, uint32 now)
 {
     std::lock_guard<std::mutex> lk(g_mtx);
@@ -296,6 +354,8 @@ void OnPlayerLine(Player* sender, Channel* ch, std::string const& msg)
     CT::Ask const a = CT::Parse(msg);
     if (a.kind == CT::Kind::None)
         return;
+    if (a.kind == CT::Kind::LookingForCraft && (reach != Reach::City || !InCity(sender)))
+        return;
 
     uint32 const now = GameTime::GetGameTimeMS();
     {
@@ -317,6 +377,7 @@ void OnPlayerLine(Player* sender, Channel* ch, std::string const& msg)
         case CT::Kind::LookingForMore:  AnswerLfm(sender, a, readers, now); return;
         case CT::Kind::LookingForGroup: AnswerLfg(sender, a, readers, now); return;
         case CT::Kind::WantToBuy:       AnswerWtb(sender, a, readers, now); return;
+        case CT::Kind::LookingForCraft: AnswerCraft(sender, a, readers, now); return;
         default: break;
     }
 

@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 class Player;
@@ -17,6 +18,9 @@ namespace Playerbot::V2::PlayerCraftOrders {
 // `text` is the order as typed ("craft ..."). Whispers the answer back (queued, refused, or the recipe list). Returns true when the text
 // was a craft order (even a refused one), so the parser stops looking.
 bool Order(Player* requester, Player* bot, std::string const& text);
+
+// Current craftable quantity for a linked item. Zero means the bot knows the recipe but needs reagents.
+std::optional<std::uint32_t> Quote(Player* bot, std::uint32_t item, std::uint32_t count);
 
 // Runs the queued crafts one at a time per bot and mails the result. Cheap: call about once a second.
 void Tick(std::uint32_t now_ms);
