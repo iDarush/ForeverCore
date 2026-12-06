@@ -36,3 +36,9 @@ A rollback script is kept next to the fix in `C:\Users\idaru\Projects\ForeverCor
   - Warlock demons, guardians and charmed units keep the old 1.5%.
   - Regen still runs only out of combat (`!IsEngaged()`), and Rate.Health still scales it.
 - **Apply:** Rebuild the worldserver image from this branch and restart worldserver. There is no DB part.
+
+## Instant mail within a game account
+
+Characters on the same game account receive new mail with items or gold immediately. The Classic baseline on this branch delayed those messages by one hour. Player mail with items or gold sent to another game account still uses `MailDeliveryDelay`.
+
+Bots send crafted items through `PlayerbotAPI::mail_send_item`, which uses zero delay. Returned mail with items follows `MailDraft::SendReturnToSender` and can still use `MailDeliveryDelay`. The instant-delivery rule for new mail does not change delivery times already recorded in the database.

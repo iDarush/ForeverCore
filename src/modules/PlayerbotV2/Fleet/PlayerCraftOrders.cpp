@@ -224,7 +224,7 @@ void Finish(Job const& j, Player const* bot, std::string const& text)
 
 } // namespace
 
-std::optional<std::uint32_t> Quote(Player* bot, std::uint32_t item, std::uint32_t count)
+std::optional<CraftQuote> Quote(Player* bot, std::uint32_t item, std::uint32_t count)
 {
     for (Job const& job : g_jobs)
         if (job.bot == bot->GetGUID().GetCounter())
@@ -253,7 +253,7 @@ std::optional<std::uint32_t> Quote(Player* bot, std::uint32_t item, std::uint32_
     if (bot->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, item, o.yield) != EQUIP_ERR_OK)
         return std::nullopt;
 
-    return plan.items;
+    return CraftQuote{ plan.items, pc::DeliveryFor(t->HasFlag(ITEM_FLAG_CONJURED), false) == pc::Delivery::Trade };
 }
 
 bool Order(Player* requester, Player* bot, std::string const& text)

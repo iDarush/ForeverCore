@@ -59,6 +59,11 @@ inline bool Accepts(From policy, Inviter const& i)
     return true;
 }
 
+inline bool AboveWorldBotLevelLimit(std::uint32_t inviter_level, std::uint32_t bot_level, bool privileged)
+{
+    return !privileged && inviter_level > bot_level && inviter_level - bot_level > 5;
+}
+
 inline char const* Name(From policy)
 {
     switch (policy)

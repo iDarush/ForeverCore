@@ -10,6 +10,7 @@
 #include "BotTradeShop.h"
 #include "ChannelTalk.h"
 #include "ClassTables.h"
+#include "InvitePolicy.h"
 #include "../Api/ClassicSpec.h"
 #include "../Fleet/BotPopulationManager.h"
 #include "../Fleet/OwnerRegistry.h"
@@ -142,13 +143,13 @@ std::vector<Cand> Readers(Player* sender, Reach reach)
     return out;
 }
 
-void Whisper(BotId bot, std::string const& to, std::string text, uint32 when_ms)
+bool Whisper(BotId bot, std::string const& to, std::string text, uint32 when_ms)
 {
     Intent it{};
     it.bot_id = bot;
     it.body = ChatIntent{ WhisperIntent{ to, std::move(text) } };
     it.defer_until_ms = when_ms;
-    Services::Intents(bot).push(std::move(it));
+    return Services::Intents(bot).push(std::move(it));
 }
 
 bool LevelOk(Player const* bot, CT::Ask const& a, uint32 player_level)
@@ -234,18 +235,19 @@ void AnswerWtb(Player* sender, CT::Ask const& a, std::vector<Cand> const& reader
     }
 }
 
-void AnswerCraft(Player* sender, CT::Ask const& a, std::vector<Cand> const& readers, uint32 now)
+bool AnswerCraft(Player* sender, CT::Ask const& a, std::vector<Cand> const& readers, uint32 now)
 {
     if (Group const* group = sender->GetGroup(); group && (group->IsFull() || !group->IsLeader(sender->GetGUID())))
-        return;
+        return false;
     if (Group const* invite = sender->GetGroupInvite(); invite && !invite->IsLeader(sender->GetGUID()))
-        return;
+        return false;
 
     WorldSession const* session = sender->GetSession();
     bool const gm = session->GetSecurity() >= SEC_GAMEMASTER;
     bool const privileged = gm || !Services::Owners().BotsOwnedBy(session->GetAccountId()).empty();
     Cand const* chosen = nullptr;
-    uint32 quantity = 0;
+    PlayerCraftOrders::CraftQuote best{};
+    uint32 checked = 0;
     for (Cand const& c : readers)
     {
         if (c.bot->GetGroupInvite() || Services::Owners().GetOwner(c.id).account_id != 0)
@@ -256,35 +258,41 @@ void AnswerCraft(Player* sender, CT::Ask const& a, std::vector<Cand> const& read
         if (social->HasIgnore(sender->GetGUID(), session->GetAccountGUID()) ||
             (!friend_ && sender->GetLevel() < sWorld->getIntConfig(CONFIG_PARTY_LEVEL_REQ)) ||
             !InvitePolicy::Accepts(Services::Config().accept_invites_from(), { true, false, gm, friend_, guildmate, false }) ||
-            (Services::Config().behavior_polite_world_bots() && !privileged && int32(sender->GetLevel()) > int32(c.bot->GetLevel()) + 5))
+            (Services::Config().behavior_polite_world_bots() &&
+                InvitePolicy::AboveWorldBotLevelLimit(sender->GetLevel(), c.bot->GetLevel(), privileged)))
             continue;
 
+        if (++checked > 24)
+            break;
         auto const quote = PlayerCraftOrders::Quote(c.bot, a.item_entry, a.craft_count);
         if (!quote)
             continue;
 
-        uint32 const filled = std::min(*quote, a.craft_count);
+        uint32 const filled = std::min(quote->quantity, a.craft_count);
+        uint32 const bestFilled = std::min(best.quantity, a.craft_count);
         bool const local = c.bot->GetZoneId() == sender->GetZoneId();
-        if (!chosen || filled > std::min(quantity, a.craft_count) ||
-            (filled == std::min(quantity, a.craft_count) && local && chosen->bot->GetZoneId() != sender->GetZoneId()))
+        if (!chosen || filled > bestFilled ||
+            (filled == bestFilled && local && chosen->bot->GetZoneId() != sender->GetZoneId()))
         {
             chosen = &c;
-            quantity = *quote;
+            best = *quote;
         }
         if (local && filled == a.craft_count)
             break;
     }
 
     if (!chosen)
-        return;
+        return false;
 
-    std::string line = quantity >= a.craft_count ? "I can craft that."
-        : quantity ? "I can make " + std::to_string(quantity) + " with what I have."
+    std::string line = best.quantity >= a.craft_count ? "I can craft that."
+        : best.quantity ? "I can make " + std::to_string(best.quantity) + " with what I have."
                    : "I know that recipe, but I'll need reagents.";
     line += " Invite me, then whisper me your craft order.";
+    if (best.requires_trade)
+        line += " Come to me to pick it up in a trade.";
     TC_LOG_INFO("playerbot.v2", "[channel] lf craft {} -> {}: item {}, quantity {}", chosen->bot->GetName(),
-        sender->GetName(), a.item_entry, quantity);
-    Whisper(chosen->id, sender->GetName(), std::move(line), now);
+        sender->GetName(), a.item_entry, best.quantity);
+    return Whisper(chosen->id, sender->GetName(), std::move(line), now + 2000u + urand(0, 6000));
 }
 
 bool TakeChannelSlot(uint64 key, uint32 now)
@@ -358,14 +366,18 @@ void OnPlayerLine(Player* sender, Channel* ch, std::string const& msg)
         return;
 
     uint32 const now = GameTime::GetGameTimeMS();
+    uint64 const senderKey = sender->GetGUID().GetCounter();
+    bool const craft = a.kind == CT::Kind::LookingForCraft;
     {
         std::lock_guard<std::mutex> lk(g_mtx);
-        uint64 const key = sender->GetGUID().GetCounter();
-        auto it = g_sender_ms.find(key);
+        auto it = g_sender_ms.find(senderKey);
         if (it != g_sender_ms.end() && !Elapsed(now, it->second, kSenderCooldownMs))
             return;
-        Prune(g_sender_ms, now, kSenderCooldownMs * 4);
-        g_sender_ms[key] = now ? now : 1u;
+        if (!craft)
+        {
+            Prune(g_sender_ms, now, kSenderCooldownMs * 4);
+            g_sender_ms[senderKey] = now ? now : 1u;
+        }
     }
 
     std::vector<Cand> const readers = Readers(sender, reach);
@@ -377,7 +389,14 @@ void OnPlayerLine(Player* sender, Channel* ch, std::string const& msg)
         case CT::Kind::LookingForMore:  AnswerLfm(sender, a, readers, now); return;
         case CT::Kind::LookingForGroup: AnswerLfg(sender, a, readers, now); return;
         case CT::Kind::WantToBuy:       AnswerWtb(sender, a, readers, now); return;
-        case CT::Kind::LookingForCraft: AnswerCraft(sender, a, readers, now); return;
+        case CT::Kind::LookingForCraft:
+            if (AnswerCraft(sender, a, readers, now))
+            {
+                std::lock_guard<std::mutex> lk(g_mtx);
+                Prune(g_sender_ms, now, kSenderCooldownMs * 4);
+                g_sender_ms[senderKey] = now ? now : 1u;
+            }
+            return;
         default: break;
     }
 

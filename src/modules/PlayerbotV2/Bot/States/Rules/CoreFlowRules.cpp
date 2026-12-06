@@ -14,6 +14,7 @@
 
 #include "Bot/IdleRule.h"
 #include "Bot/InstanceFullHold.h"
+#include "Bot/InvitePolicy.h"
 #include "Group/GroupSnapshot.h"
 #include "Bot/BotAI.h"
 #include "Bot/BotSnapshotView.h"
@@ -270,7 +271,7 @@ bool GroupInviteAcceptFire(BotSnapshotView const& s, BotAI& ai,
             why = "sorry, in the middle of a fight";
         else if (s.in_battleground())
             why = "sorry, busy in a battleground";
-        else if (int32(s.group_invite_leader_level()) > int32(s.level()) + 5 && !s.group_invite_leader_privileged())
+        else if (InvitePolicy::AboveWorldBotLevelLimit(s.group_invite_leader_level(), s.level(), s.group_invite_leader_privileged()))
             why = "sorry, you're a bit too high level for me";
         if (why)
         {

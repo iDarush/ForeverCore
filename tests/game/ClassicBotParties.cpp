@@ -199,3 +199,12 @@ TEST_CASE("Playerbot.Interact.AcceptInvitesFrom: whose invite a bot takes", "[Cl
         CHECK(IP::Accepts(f, botToOwned));
     }
 }
+
+TEST_CASE("World bot invite level limit allows five levels and exempts privileged players", "[ClassicBotParties]")
+{
+    using Playerbot::InvitePolicy::AboveWorldBotLevelLimit;
+    CHECK_FALSE(AboveWorldBotLevelLimit(29, 30, false));
+    CHECK_FALSE(AboveWorldBotLevelLimit(35, 30, false));
+    CHECK(AboveWorldBotLevelLimit(36, 30, false));
+    CHECK_FALSE(AboveWorldBotLevelLimit(36, 30, true));
+}
