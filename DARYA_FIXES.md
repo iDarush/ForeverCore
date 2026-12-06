@@ -1,0 +1,28 @@
+# Darya's custom fixes
+
+Branch `darya-fixes` on the fork [iDarush/ForeverCore](https://github.com/iDarush/ForeverCore) (upstream: [Karrz1/ForeverCore](https://github.com/Karrz1/ForeverCore), also known as `Karrz1/TrinityCore`). Based on `forever-bots` at `d997ff5b`.
+
+These SQL files live in `sql/custom/world/` so a new worldserver image (see `docker/Dockerfile`) picks them up on first start after a rebuild. They are safe to run again. They do **not** apply themselves to an already-running database: apply them by hand, then reload the matching table in the worldserver console (no container restart).
+
+## Mark of Akir stays on after the undercover quests
+
+- **File:** `sql/custom/world/2026_12_06_00_world_forever_mark_of_akir_remove.sql`
+- **Symptom:** After handing in *Among the Faithful* (92528) and taking *Havoc in the Highlands* (92550), the Mark of Akir aura (spell 1254832) stayed on the player. Al'Aketh Stormcallers and Living Lightning in Falaath Village stayed friendly, and the client showed "Нельзя применить к этой цели" when trying to attack them.
+- **Fix:** Two `spell_area` rows with the AUTOREMOVE flag. TrinityCore drops the aura when the quest state no longer matches:
+  - on rewarding 92528 to Constable Aonda (the mark is only the disguise for the infiltration);
+  - on accepting 92550, as a safety net for characters who already had 92528 rewarded before this fix.
+- **How to apply on a live server** (already done on the local Docker world DB on 2026-12-06):
+
+```bash
+mysql world < sql/custom/world/2026_12_06_00_world_forever_mark_of_akir_remove.sql
+```
+
+Then, in the worldserver console:
+
+```
+.reload spell_area
+```
+
+Players who still have the mark can right-click the buff off, or abandon and re-take 92550 (accepting it removes the aura). Do not ask Sania or Jasaan to restore the mark after 92528 is rewarded: the same rows also block recasting it.
+
+A rollback script is kept next to the fix in `C:\Users\idaru\Projects\ForeverCore\db-fixes\` (not in this branch).
