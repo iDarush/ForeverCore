@@ -1046,7 +1046,16 @@ void Creature::RegenerateHealth()
     {
         float HealthIncreaseRate = sWorld->getRate(RATE_HEALTH);
 
-        addvalue = 0.015f * ((float)GetMaxHealth()) * HealthIncreaseRate;
+        // Classic 1.60 (vanilla): a hunter pet out of combat gets back about 10% of its max health a tick, not the retail 1.5%
+        // (about 300 a tick at level 60 in vanilla). Rounded and at least 1, so a low level pet keeps healing. Other controlled
+        // creatures (warlock demons, guardians, charmed units) keep the retail rate.
+        if (IsHunterPet())
+        {
+            float const regen = 0.10f * float(GetMaxHealth()) * HealthIncreaseRate;
+            addvalue = regen > 0.0f ? std::max(1u, uint32(std::round(regen))) : 0;
+        }
+        else
+            addvalue = 0.015f * ((float)GetMaxHealth()) * HealthIncreaseRate;
     }
     else
         addvalue = maxValue/3;

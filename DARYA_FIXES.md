@@ -26,3 +26,13 @@ Then, in the worldserver console:
 Players who still have the mark can right-click the buff off, or abandon and re-take 92550 (accepting it removes the aura). Do not ask Sania or Jasaan to restore the mark after 92528 is rewarded: the same rows also block recasting it.
 
 A rollback script is kept next to the fix in `C:\Users\idaru\Projects\ForeverCore\db-fixes\` (not in this branch).
+## Hunter pet heals too slowly out of combat (C++, needs a worldserver rebuild)
+
+- **File:** `src/server/game/Entities/Creature/Creature.cpp`, `Creature::RegenerateHealth()`
+- **Symptom:** After a fight a hunter pet took over a minute to heal from low health. It healed slower than the hunter herself.
+- **Cause:** Controlled creatures still used the retail rule of 1.5% max health per 2 s tick (`0.015f`), truncated to an integer. Forever already moved player regen to the vanilla spirit formula (`Player::RegenerateHealth`), but never did the same for pets. In vanilla a hunter pet gets back about 10% a tick (about 300 a tick at level 60).
+- **Fix:**
+  - Hunter pets (`IsHunterPet()`) now regenerate `10% * MaxHealth * Rate.Health` a tick, rounded, minimum 1 (if the rate is above 0). From near zero that is about 20 s to full health, instead of about 67 s.
+  - Warlock demons, guardians and charmed units keep the old 1.5%.
+  - Regen still runs only out of combat (`!IsEngaged()`), and Rate.Health still scales it.
+- **Apply:** Rebuild the worldserver image from this branch and restart worldserver. There is no DB part.
