@@ -260,3 +260,30 @@ TEST_CASE("PlayerCraftOrder: a cast waits for mana", "[playercraft]")
     CHECK_FALSE(WaitForMana(false, 400, 2000, 400));
     CHECK_FALSE(WaitForMana(true, 0, 0, 0));         // no mana cost (a tailoring recipe): never waits
 }
+
+TEST_CASE("PlayerCraftOrder: which stacks of a finished order go into the trade window", "[playercraft]")
+{
+    // Three red linen bags (they do not stack) were made, and one went over: the delivery held one item only (Darya, 2026-12-07).
+    CHECK(PickDeliveryStacks({ 1, 1, 1 }, 3, 6) == std::vector<std::size_t>{ 0, 1, 2 });
+    CHECK(PickDeliveryStacks({ 1, 1 }, 2, 6) == std::vector<std::size_t>{ 0, 1 });    // the two left after the first trade
+    CHECK(PickDeliveryStacks({ 1, 1, 1 }, 2, 6) == std::vector<std::size_t>{ 0, 1 }); // only the ordered count: the third is the bot's own
+    CHECK(PickDeliveryStacks({ 1, 1, 1, 1, 1, 1, 1, 1 }, 8, 6).size() == 6);          // a window holds six; the rest is the next window
+    CHECK(PickDeliveryStacks({ 1, 1, 1 }, 3, 2) == std::vector<std::size_t>{ 0, 1 });
+    // A stack of the order: it goes whole.
+    CHECK(PickDeliveryStacks({ 20 }, 20, 6) == std::vector<std::size_t>{ 0 });
+    // The bot's own stock merged into the stack: left out while another stack fits, else the stack goes whole (a trade cannot split it).
+    CHECK(PickDeliveryStacks({ 23, 2 }, 2, 6) == std::vector<std::size_t>{ 1 });
+    CHECK(PickDeliveryStacks({ 23 }, 20, 6) == std::vector<std::size_t>{ 0 });
+    CHECK(PickDeliveryStacks({}, 3, 6).empty());
+    CHECK(PickDeliveryStacks({ 1 }, 0, 6).empty());
+}
+
+TEST_CASE("PlayerCraftOrder: trade me is recognised in a whisper", "[playercraft]")
+{
+    CHECK(IsTradeMeOrder("trade me"));
+    CHECK(IsTradeMeOrder("trade me linen"));
+    CHECK(IsTradeMeOrder("trade me \xD0\x9A\xD1\x80\xD0\xB0\xD1\x81\xD0\xBD\xD0\xB0\xD1\x8F \xD1\x81\xD1\x83\xD0\xBC\xD0\xBA\xD0\xB0"));
+    CHECK_FALSE(IsTradeMeOrder("trade"));
+    CHECK_FALSE(IsTradeMeOrder("trade meat"));
+    CHECK_FALSE(IsTradeMeOrder("please trade me"));
+}

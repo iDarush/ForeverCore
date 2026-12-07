@@ -3,6 +3,7 @@
 #include "BotLanguage.h"
 #include "BotItemScorer.h"
 #include "BotTrade.h"
+#include "../Bot/PlayerCraftOrder.h"
 #include "PlayerbotAPI.h"
 #include "AuctionHouseMgr.h"
 #include "GameTime.h"
@@ -15,6 +16,7 @@
 #include "SpellMgr.h"
 #include "TradeData.h"
 #include "TradePackets.h"
+#include "Util.h"
 #include "WorldSession.h"
 #include <algorithm>
 #include <cctype>
@@ -43,6 +45,7 @@ struct Delivery
     ObjectGuid requester;
     uint32 entry = 0;
     uint32 stamp_ms = 0;
+    uint32 count = 1;        // ordered items still to hand over
 };
 
 struct Gift
@@ -267,6 +270,22 @@ bool PlaceOrder(Player const* bot, Player const* buyer, size_t index, Offer& out
 }
 
 namespace {
+// Lower case for any language: "trade me красная льняная сумка" has to find "Красная льняная сумка" (the byte-wise tolower left
+// every Cyrillic capital as it was).
+std::string LowerUtf8(std::string s)
+{
+    std::wstring w;
+    if (Utf8toWStr(s, w))
+    {
+        wstrToLower(w);
+        std::string out;
+        if (WStrToUtf8(w, out))
+            return out;
+    }
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    return s;
+}
+
 // What eating or drinking the item gives back while sitting: mana (a drink), health (food), or both.
 void RegenOf(ItemTemplate const* t, bool& mana, bool& health)
 {
@@ -294,9 +313,11 @@ std::vector<Item*> PickGifts(Player* bot, Player* partner, std::string const& wa
         for (char c : wanted + " ")
         {
             unsigned char const u = static_cast<unsigned char>(c);
-            if (std::isalnum(u) || u >= 0x80 || c == '\'') w += char(std::tolower(u));
+            if (std::isalnum(u) || u >= 0x80 || c == '\'') w += char(c);
             else if (!w.empty()) { words.push_back(std::move(w)); w.clear(); }
         }
+        for (std::string& word : words)
+            word = LowerUtf8(std::move(word));
     }
     static constexpr std::string_view kSmall[] = { "some", "me", "the", "a", "an", "your", "you", "of", "and", "my", "please", "pls",
                                                   "give", "trade", "few", "couple", "spare", "extra", "any", "all" };
@@ -329,8 +350,7 @@ std::vector<Item*> PickGifts(Player* bot, Player* partner, std::string const& wa
         if (!t || !IsTradeable(it) || it->IsBindedNotWith(partner)) return ItemSearchCallbackResult::Continue;
         if (!by_category)
         {
-            std::string name = NameOf(t);
-            std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+            std::string const name = LowerUtf8(NameOf(t));
             bool all = true;
             for (std::string const& w : words)
                 if (name.find(w) == std::string::npos) { all = false; break; }
@@ -432,11 +452,11 @@ Result StepEnchant(Player* bot, TradeData* mine, TradeData* his, Player* partner
 
 } // namespace
 
-void StoreDelivery(Player const* bot, ObjectGuid requester, uint32 entry)
+void StoreDelivery(Player const* bot, ObjectGuid requester, uint32 entry, uint32 count)
 {
     std::lock_guard<std::mutex> lk(g_mtx);
     if (g_deliveries.size() > 4096) g_deliveries.clear();
-    g_deliveries[bot->GetGUID().GetCounter()] = Delivery{ requester, entry, GameTime::GetGameTimeMS() };
+    g_deliveries[bot->GetGUID().GetCounter()] = Delivery{ requester, entry, GameTime::GetGameTimeMS(), std::max<uint32>(count, 1u) };
 }
 
 std::vector<std::string> Describe(std::vector<Offer> const& list)
@@ -601,13 +621,21 @@ Result Step(Player* bot, TradeData* mine, TradeData* his, bool gift_ok, bool fro
                 g_deliveries.erase(it);
             else if (it->second.requester == partner->GetGUID())
             {
-                std::vector<Item*> held = bot->GetItemListByEntry(it->second.entry, false);
-                if (held.empty())
+                // The stacks of the order that may change hands; the bot's own stock of the item stays (only the ordered count goes).
+                std::vector<Item*> held;
+                for (Item* h : bot->GetItemListByEntry(it->second.entry, false))
+                    if (h && IsTradeable(h) && !h->IsBindedNotWith(partner))
+                        held.push_back(h);
+                if (held.empty() || it->second.count == 0)
                     g_deliveries.erase(it);
                 else
                 {
-                    pending.push_back(held.front());
-                    v.has_delivery = true;
+                    std::vector<uint32> sizes;
+                    for (Item* h : held)
+                        sizes.push_back(h->GetCount());
+                    for (std::size_t idx : ::Playerbot::V2::PlayerCraft::PickDeliveryStacks(sizes, it->second.count, TRADE_SLOT_TRADED_COUNT))
+                        pending.push_back(held[idx]);
+                    v.has_delivery = !pending.empty();
                 }
             }
         }
@@ -708,6 +736,16 @@ Result Step(Player* bot, TradeData* mine, TradeData* his, bool gift_ok, bool fro
         }
         case BotTrade::Act::Accept:
         {
+            uint32 delivery_entry = 0, stock_before = 0;
+            if (v.has_delivery)
+            {
+                std::lock_guard<std::mutex> lk(g_mtx);
+                auto d = g_deliveries.find(bot->GetGUID().GetCounter());
+                if (d != g_deliveries.end() && d->second.requester == partner->GetGUID())
+                    delivery_entry = d->second.entry;
+            }
+            if (delivery_entry)
+                stock_before = bot->GetItemCount(delivery_entry, false);
             WorldPacket data(CMSG_ACCEPT_TRADE);
             data << uint32(his->GetServerStateIndex());
             WorldPackets::Trade::AcceptTrade accept(std::move(data));
@@ -717,6 +755,22 @@ Result Step(Player* bot, TradeData* mine, TradeData* his, bool gift_ok, bool fro
             {
                 std::lock_guard<std::mutex> lk(g_mtx);
                 g_gifts.erase(bot->GetGUID().GetCounter());
+            }
+            // A finished trade: what left the bags is taken off the order. An order of three bags is three windows' worth if need be, and
+            // is not forgotten after the first (the delivery used to hold one item and nothing else, Darya's three bags, 2026-12-07).
+            if (delivery_entry && !bot->GetTradeData())
+            {
+                uint32 const stock_after = bot->GetItemCount(delivery_entry, false);
+                uint32 const moved = stock_before > stock_after ? stock_before - stock_after : 0u;
+                std::lock_guard<std::mutex> lk(g_mtx);
+                auto d = g_deliveries.find(bot->GetGUID().GetCounter());
+                if (d != g_deliveries.end() && d->second.entry == delivery_entry)
+                {
+                    if (moved >= d->second.count)
+                        g_deliveries.erase(d);
+                    else
+                        d->second.count -= moved;
+                }
             }
             // The trade went through (the window is gone): the gear it took as upgrades is in its bags now, to be worn at once
             // (BotAI::WearGiftGear). Only a finished trade counts; a window still open waits for the player.

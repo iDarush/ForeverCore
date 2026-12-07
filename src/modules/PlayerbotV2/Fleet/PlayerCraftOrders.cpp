@@ -447,7 +447,7 @@ void Tick(std::uint32_t now_ms)
                             Finish(j, bot, fmt::format("I made {}, but it is soulbound to me and I cannot give it away.", link));
                         else
                         {
-                            TradeShop::StoreDelivery(bot, j.requester_guid, j.item);
+                            TradeShop::StoreDelivery(bot, j.requester_guid, j.item, std::min(crafted, j.wanted));
                             if (OpenTradeWith(bot, ObjectAccessor::FindConnectedPlayer(j.requester_guid)))
                                 Finish(j, bot, fmt::format("Here you go, {}.", link));
                             else
@@ -526,7 +526,7 @@ void Tick(std::uint32_t now_ms)
                 }
                 else if (now_ms - j.mail_ms > kMailWaitMs)
                 {
-                    TradeShop::StoreDelivery(bot, j.requester_guid, j.item);
+                    TradeShop::StoreDelivery(bot, j.requester_guid, j.item, std::max(j.mailing - gone, 1u));
                     Finish(j, bot, fmt::format("I made it but the mail failed ({} of {} left my bags); open a trade with me and I'll hand it over.", gone, j.mailing));
                     done = true;
                 }

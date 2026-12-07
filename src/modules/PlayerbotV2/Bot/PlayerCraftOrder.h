@@ -13,6 +13,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace Playerbot::V2::PlayerCraft {
 
@@ -341,6 +342,38 @@ constexpr bool WaitForMana(bool drinking, std::uint32_t mana, std::uint32_t max_
     if (drinking && mana < max_mana)
         return true;
     return mana < cost;
+}
+
+// Which stacks of the bot's bags go into a trade window to hand over an order of `remaining` items (`stack_counts`: each tradeable stack
+// of the item, in bag order). A window holds `max_slots` items, so a bigger order takes more windows. A stack larger than what is still
+// owed is the bot's own stock merged with the order and stays, unless nothing else is left: then the first stack goes whole (a trade
+// cannot split a stack), as the delivery always did.
+inline std::vector<std::size_t> PickDeliveryStacks(std::vector<std::uint32_t> const& stack_counts, std::uint32_t remaining, std::size_t max_slots)
+{
+    std::vector<std::size_t> out;
+    std::uint32_t left = remaining;
+    for (std::size_t i = 0; i < stack_counts.size() && out.size() < max_slots && left > 0; ++i)
+    {
+        std::uint32_t const n = stack_counts[i];
+        if (n == 0 || n > left)
+            continue;
+        out.push_back(i);
+        left -= n;
+    }
+    if (out.empty() && remaining > 0 && max_slots > 0)
+        for (std::size_t i = 0; i < stack_counts.size(); ++i)
+            if (stack_counts[i] > 0)
+            {
+                out.push_back(i);
+                break;
+            }
+    return out;
+}
+
+// "trade me" / "trade me <things>" as a normalized whisper (lower case, single spaces): the bot opens a trade and hands things over.
+inline bool IsTradeMeOrder(std::string_view norm)
+{
+    return norm == "trade me" || norm.starts_with("trade me ");
 }
 
 } // namespace Playerbot::V2::PlayerCraft

@@ -3181,7 +3181,10 @@ bool BotCommandParser::DispatchSingle(Player* sender, Player* bot, std::string c
     {
         std::string norm, why;
         authorized = ::Playerbot::Bridge::SafeOrder(msg, norm, why) ||
-            (direct && (norm == "learnrecipe" || norm.starts_with("learnrecipe ")));
+            (direct && (norm == "learnrecipe" || norm.starts_with("learnrecipe "))) ||
+            // "trade me <things>" from whoever leads the bot's group (the same rule as the bridge's trade action); a plain member
+            // still cannot take things out of the bot's bags.
+            (direct && ::Playerbot::V2::PlayerCraft::IsTradeMeOrder(norm) && ControlsForGroupOrder(sender, bot));
     }
     bool const handled = authorized && DispatchSingleImpl(sender, bot, msg);
     // A whispered order the bot may not take was dropped without a word, so the player could not tell it from a broken command

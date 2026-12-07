@@ -46,3 +46,12 @@ Bots send crafted items through `PlayerbotAPI::mail_send_item`, which uses zero 
 ## Learn traded profession recipes in a group
 
 Grouped bots can learn recipe items from their bags while standing still out of combat. Whisper `learnrecipe 5771` or `learnrecipe [recipe item link]` to ask a bot to use a specific recipe. The bot checks its bags, skill, and current activity before trying to use the item.
+
+## Craft orders hand over every item, and `trade me` works from the group leader
+
+- **Symptom:** `craft <bag> x3` made three non-stacking bags, but the trade window held only one. The other two stayed in the bot's bags. A whispered `trade me <item>` was then refused as "not the owner".
+- **Cause:** The craft delivery (`TradeShop::StoreDelivery`) remembered only the item, and `Step` put one item in the window. An unowned companion also took only the "safe" orders from its group, and `trade me` was not among them.
+- **Fix:**
+  - The delivery now carries the ordered count. Each window gets up to that many tradeable items (at most six; a bigger order takes another window), and a finished trade takes what left the bags off the count. The bot's own stock of the item is not given away.
+  - `trade me` and `trade me <item name or link>` are accepted from the player who controls the bot's group (`ControlsForGroupOrder`), as `learnrecipe` is. An ordinary group member still cannot. The item name now matches regardless of letter case in any language (`trade me красная льняная сумка`).
+- **Apply:** Rebuild the worldserver image from this branch and restart worldserver. No DB part.

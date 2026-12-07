@@ -56,7 +56,9 @@ bool PlaceOrder(Player const* bot, Player const* buyer, size_t index, Offer& out
 
 // A finished craft order that cannot go by mail (a conjured item, or the mail failed): when `requester` opens a trade with the bot
 // within ten minutes, the bot puts the item (`entry`, from its bags) in the window and accepts once he has. One per bot.
-void StoreDelivery(Player const* bot, ObjectGuid requester, uint32 entry);
+// `count`: how many of it were ordered. Only that many go over (never the bot's own stock of it), at most six slots a window; what
+// a trade handed over is taken off the count, and the delivery ends at zero.
+void StoreDelivery(Player const* bot, ObjectGuid requester, uint32 entry, uint32 count = 1);
 
 // Things from the bot's bags for a trade it opens with its owner (or the player leading its group) because he asked for them
 // ("trade me some stuff", Bridge "trade"). `wanted` empty or a general word ("stuff", "anything"): what helps him, his quest items
