@@ -1410,7 +1410,7 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         void SetStableMaster(ObjectGuid stableMaster);
 
         Pet* GetPet() const;
-        Pet* SummonPet(uint32 entry, Optional<PetSaveMode> slot, float x, float y, float z, float ang, uint32 despwtime, bool* isNew = nullptr);
+        Pet* SummonPet(uint32 entry, Optional<PetSaveMode> slot, float x, float y, float z, float ang, uint32 despwtime, bool* isNew = nullptr, Optional<uint32> resurrectHealthPct = {});
         void RemovePet(Pet* pet, PetSaveMode mode, bool returnreagent = false);
         void DeletePetFromDB(uint32 petNumber);
         void SendTameFailure(PetTameResult result);

@@ -226,7 +226,7 @@ public:
     }
 };
 
-bool Pet::LoadPetFromDB(Player* owner, uint32 petEntry, uint32 petnumber, bool current, Optional<PetSaveMode> forcedSlot /*= {}*/)
+bool Pet::LoadPetFromDB(Player* owner, uint32 petEntry, uint32 petnumber, bool current, Optional<PetSaveMode> forcedSlot /*= {}*/, Optional<uint32> resurrectHealthPct /*= {}*/)
 {
     m_loading = true;
 
@@ -363,7 +363,9 @@ bool Pet::LoadPetFromDB(Player* owner, uint32 petEntry, uint32 petnumber, bool c
         SetPower(POWER_HAPPINESS, savedmana ? std::min<int32>(savedmana, HAPPINESS_MAX) : HAPPINESS_MAX / 2);
     }
 
-    if (!savedhealth && getPetType() == HUNTER_PET)
+    // Revive Pet cast with the pet not in the world: it loads alive at resurrectHealthPct percent of its max health (set in the
+    // load callback, once the owner-scaled maximum is known) instead of as a corpse that the spell could no longer revive.
+    if (!savedhealth && getPetType() == HUNTER_PET && !resurrectHealthPct)
         setDeathState(JUST_DIED);
 
     // Current health and mana are deliberately NOT restored here: SetHealth/SetPower clamp to their
@@ -420,7 +422,7 @@ bool Pet::LoadPetFromDB(Player* owner, uint32 petEntry, uint32 petnumber, bool c
         owner->ToPlayer()->SetLastPetNumber(petInfo->PetNumber);
 
     owner->GetSession()->AddQueryHolderCallback(CharacterDatabase.DelayQueryHolder(std::make_shared<PetLoadQueryHolder>(ownerid, petInfo->PetNumber)))
-        .AfterComplete([this, owner, session = owner->GetSession(), map, isTemporarySummon, current, savedhealth, savedmana, lastSaveTime = petInfo->LastSaveTime, specializationId = petInfo->SpecializationId, petNumber = petInfo->PetNumber](SQLQueryHolderBase const& holder)
+        .AfterComplete([this, owner, session = owner->GetSession(), map, isTemporarySummon, current, savedhealth, savedmana, resurrectHealthPct, lastSaveTime = petInfo->LastSaveTime, specializationId = petInfo->SpecializationId, petNumber = petInfo->PetNumber](SQLQueryHolderBase const& holder)
     {
         // The pet is not in the world yet; this pending load owns the object until it is either completed
         // (AddToMap below) or disposed of here. Cancellation or invalidation therefore can never strand a
@@ -498,6 +500,8 @@ bool Pet::LoadPetFromDB(Player* owner, uint32 petEntry, uint32 petnumber, bool c
         // regenerated the difference on every login or teleport.
         if (getPetType() == SUMMON_PET && !current)
             SetFullPower(POWER_MANA);
+        else if (resurrectHealthPct)
+            SetHealth(CountPctFromMaxHealth(int32(*resurrectHealthPct)));
         else if (savedhealth || getPetType() != HUNTER_PET)
         {
             SetHealth(savedhealth);
@@ -559,6 +563,10 @@ bool Pet::LoadPetFromDB(Player* owner, uint32 petEntry, uint32 petnumber, bool c
         // must be after SetMinion (owner guid check)
         LoadTemplateImmunities(0);
         m_loading = false;
+
+        // The stable slot still holds the dead pet (0 health) until a save; Revive Pet saves the revived pet at once.
+        if (resurrectHealthPct)
+            SavePetToDB(PET_SAVE_AS_CURRENT);
     });
 
     return true;

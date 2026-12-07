@@ -33156,13 +33156,13 @@ Guild const* Player::GetGuild() const
     return guildId ? sGuildMgr->GetGuildById(guildId) : nullptr;
 }
 
-Pet* Player::SummonPet(uint32 entry, Optional<PetSaveMode> slot, float x, float y, float z, float ang, uint32 duration, bool* isNew /*= nullptr*/)
+Pet* Player::SummonPet(uint32 entry, Optional<PetSaveMode> slot, float x, float y, float z, float ang, uint32 duration, bool* isNew /*= nullptr*/, Optional<uint32> resurrectHealthPct /*= {}*/)
 {
     PetStable& petStable = GetOrInitPetStable();
 
     Pet* pet = new Pet(this, SUMMON_PET);
 
-    if (pet->LoadPetFromDB(this, entry, 0, false, slot))
+    if (pet->LoadPetFromDB(this, entry, 0, false, slot, resurrectHealthPct))
     {
         if (duration > 0)
             pet->SetDuration(duration);

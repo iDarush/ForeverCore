@@ -4445,8 +4445,6 @@ void Spell::EffectResurrectPet()
         return;
 
     // Maybe player dismissed dead pet or pet despawned?
-    bool hadPet = true;
-
     if (!player->GetPet())
     {
         PetStable const* petStable = player->GetPetStable();
@@ -4459,8 +4457,10 @@ void Spell::EffectResurrectPet()
 
         // Position passed to SummonPet is irrelevant with current implementation,
         // pet will be relocated without using these coords in Pet::LoadPetFromDB
-        player->SummonPet(0, slot, 0.0f, 0.0f, 0.0f, 0.0f, 0);
-        hadPet = false;
+        // The pet loads asynchronously, so GetPet() stays empty until it is in the world: have the load itself bring it back
+        // alive at effectValue percent health instead of loading it dead and returning below.
+        player->SummonPet(0, slot, 0.0f, 0.0f, 0.0f, 0.0f, 0, nullptr, uint32(effectValue));
+        return;
     }
 
     // TODO: Better to fail Hunter's "Revive Pet" at cast instead of here when casting ends
@@ -4468,16 +4468,13 @@ void Spell::EffectResurrectPet()
     if (!pet || pet->IsAlive())
         return;
 
-    // If player did have a pet before reviving, teleport it
-    if (hadPet)
-    {
-        // Reposition the pet's corpse before reviving so as not to grab aggro
-        // We can use a different, more accurate version of GetClosePoint() since we have a pet
-        float x, y, z; // Will be used later to reposition the pet if we have one
-        player->GetClosePoint(x, y, z, pet->GetCombatReach(), PET_FOLLOW_DIST, pet->GetFollowAngle());
-        pet->NearTeleportTo(x, y, z, player->GetOrientation());
-        pet->Relocate(x, y, z, player->GetOrientation()); // This is needed so SaveStayPosition() will get the proper coords.
-    }
+    // The player did have a pet before reviving, teleport it
+    // Reposition the pet's corpse before reviving so as not to grab aggro
+    // We can use a different, more accurate version of GetClosePoint() since we have a pet
+    float x, y, z; // Will be used later to reposition the pet if we have one
+    player->GetClosePoint(x, y, z, pet->GetCombatReach(), PET_FOLLOW_DIST, pet->GetFollowAngle());
+    pet->NearTeleportTo(x, y, z, player->GetOrientation());
+    pet->Relocate(x, y, z, player->GetOrientation()); // This is needed so SaveStayPosition() will get the proper coords.
 
     pet->ReplaceAllDynamicFlags(UNIT_DYNFLAG_NONE);
     pet->RemoveUnitFlag(UNIT_FLAG_SKINNABLE);

@@ -55,3 +55,10 @@ Grouped bots can learn recipe items from their bags while standing still out of 
   - The delivery now carries the ordered count. Each window gets up to that many tradeable items (at most six; a bigger order takes another window), and a finished trade takes what left the bags off the count. The bot's own stock of the item is not given away.
   - `trade me` and `trade me <item name or link>` are accepted from the player who controls the bot's group (`ControlsForGroupOrder`), as `learnrecipe` is. An ordinary group member still cannot. The item name now matches regardless of letter case in any language (`trade me красная льняная сумка`).
 - **Apply:** Rebuild the worldserver image from this branch and restart worldserver. No DB part.
+
+## Revive Pet brings back a pet that is not summoned
+
+- **Symptom:** With the hunter pet dead and not in the world (after a relog, a ship or a teleport), Revive Pet finished its cast but the pet came back as a corpse at 0 health, and a second cast was needed.
+- **Cause:** `Spell::EffectResurrectPet` summoned the dead pet from the database, but the load is asynchronous, so `GetPet()` was still empty and the effect returned before reviving anything.
+- **Fix:** The cast now passes the revive health percent through `Player::SummonPet` into `Pet::LoadPetFromDB`. The load callback then brings the pet in alive at that percent of its max health (instead of `JUST_DIED`) and saves it at once. A dead pet that is already in the world is revived as before.
+- **Apply:** Rebuild the worldserver image from this branch and restart worldserver. No DB part.
