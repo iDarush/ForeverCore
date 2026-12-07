@@ -62,3 +62,12 @@ Grouped bots can learn recipe items from their bags while standing still out of 
 - **Cause:** `Spell::EffectResurrectPet` summoned the dead pet from the database, but the load is asynchronous, so `GetPet()` was still empty and the effect returned before reviving anything.
 - **Fix:** The cast now passes the revive health percent through `Player::SummonPet` into `Pet::LoadPetFromDB`. The load callback then brings the pet in alive at that percent of its max health (instead of `JUST_DIED`) and saves it at once. A dead pet that is already in the world is revived as before.
 - **Apply:** Rebuild the worldserver image from this branch and restart worldserver. No DB part.
+## Beast Training: no ghost ranks, and an "already learned" message
+
+- **Symptom:** The Beast Training window kept offering pet abilities the pet already had, or had at a higher rank (Great Stamina rank 1 with rank 2 known). Pressing Learn did nothing and said nothing.
+- **Cause:** The hunter's spell book kept every pet teaching spell it ever bought (4195 and 4196, 24547 and 24556). A pet that learns a higher rank loses the lower one, and the client marks a rank learned only for the exact ability the pet has, so the lower teaching spells always looked new. The cast then did nothing: `Pet::addSpell` silently ignores a lower rank.
+- **Fix:**
+  - `Player::RemoveSupersededPetTeachSpells` drops a hunter's pet teaching spell once the book holds a higher rank of the same pet ability (found through `Pet::GetTrainerTaughtPetSpell` and the spell ranks, no spell IDs listed). It runs when the hunter learns such a spell and on login, so characters that already have both ranks are cleaned up too. A spell that has a higher rank in the spell chain is left to the chain.
+  - A pet trainer does not sell a rank again when the hunter has a higher one (`Trainer::GetSpellState` says Known).
+  - `Spell::CheckCast` fails a pet-teaching cast (`LEARN_SPELL` / `LEARN_PET_SPELL` on the pet) with "You have already learned that spell" when the pet knows the ability or a higher rank.
+- **Apply:** Rebuild the worldserver image from this branch and restart worldserver. No DB part: the extra rows leave `character_spell` at the next login.

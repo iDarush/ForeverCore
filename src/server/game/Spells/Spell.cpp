@@ -6511,6 +6511,10 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
                 if (m_spellInfo->SpellLevel > pet->GetLevel())
                     return SPELL_FAILED_LOWLEVEL;
 
+                // Classic 1.60: the pet already has this ability or a higher rank of it: say so, not an empty cast
+                if (pet->KnowsSpellOrHigherRank(learn_spellproto->Id))
+                    return SPELL_FAILED_SPELL_LEARNED;
+
                 // Classic 1.60: the Grimoire spells (20270...) have no level of their own any more, so check the taught rank
                 // (vanilla spellLevel of the grimoire), and only teach a demon spells of its own family skill line
                 if (learn_spellproto->SpellLevel > pet->GetLevel())
@@ -6564,6 +6568,10 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
 
                     if (m_spellInfo->SpellLevel > pet->GetLevel())
                         return SPELL_FAILED_LOWLEVEL;
+
+                    // Classic 1.60: the pet already has this ability or a higher rank of it: say so, not an empty cast
+                    if (pet->KnowsSpellOrHigherRank(learn_spellproto->Id))
+                        return SPELL_FAILED_SPELL_LEARNED;
                 }
                 break;
             }

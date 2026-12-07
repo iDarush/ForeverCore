@@ -405,6 +405,10 @@ namespace Trainer
             if (!player->IsSpellFitByClassAndRace(trainerSpell->SpellId))
                 return SpellState::Unavailable;
 
+            // the hunter already has a higher rank of it: the lower one is not sold again (it would only be removed again)
+            if (player->HasHigherRankPetTeachSpell(trainerSpell->SpellId))
+                return SpellState::Known;
+
             Pet const* pet = GetTrainablePet(player);
             if (!pet)
                 return SpellState::Unavailable;

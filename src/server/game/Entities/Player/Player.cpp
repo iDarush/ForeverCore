@@ -3671,6 +3671,62 @@ void Player::LearnSpell(uint32 spell_id, bool dependent, int32 fromSkill /*= 0*/
     }
     else
         UpdateQuestObjectiveProgress(QUEST_OBJECTIVE_LEARNSPELL, spell_id, 1);
+
+    // Classic 1.60: a higher rank of a spell that teaches the hunter's pet replaces the lower rank in the spell book
+    if (learning && GetClass() == CLASS_HUNTER && Pet::GetTrainerTaughtPetSpell(spell_id))
+        RemoveSupersededPetTeachSpells();
+}
+
+// The spell book holds a hunter's pet teaching spells (Beast Training, e.g. Great Stamina 4195 / 4196). The client lists every one of
+// them for the pet and marks a rank learned only when the pet has that exact ability, but a pet that learns a higher rank loses the
+// lower one, so a lower teaching spell kept in the book showed as learnable for good (and learned nothing).
+bool Player::HasHigherRankPetTeachSpell(uint32 teachSpellId) const
+{
+    uint32 const petSpellId = Pet::GetTrainerTaughtPetSpell(teachSpellId);
+    if (!petSpellId)
+        return false;
+
+    SpellInfo const* petSpell = sSpellMgr->GetSpellInfo(petSpellId, DIFFICULTY_NONE);
+    if (!petSpell || !petSpell->IsRanked())
+        return false;
+
+    for (auto const& [knownId, playerSpell] : m_spells)
+    {
+        if (knownId == teachSpellId || playerSpell.state == PLAYERSPELL_REMOVED || playerSpell.disabled)
+            continue;
+
+        uint32 const knownPetSpellId = Pet::GetTrainerTaughtPetSpell(knownId);
+        if (!knownPetSpellId)
+            continue;
+
+        if (SpellInfo const* knownPetSpell = sSpellMgr->GetSpellInfo(knownPetSpellId, DIFFICULTY_NONE))
+            if (knownPetSpell->IsDifferentRankOf(petSpell) && knownPetSpell->IsHighRankOf(petSpell))
+                return true;
+    }
+    return false;
+}
+
+void Player::RemoveSupersededPetTeachSpells()
+{
+    if (GetClass() != CLASS_HUNTER)
+        return;
+
+    std::vector<uint32> superseded;
+    for (auto const& [spellId, playerSpell] : m_spells)
+    {
+        if (playerSpell.state == PLAYERSPELL_REMOVED || playerSpell.disabled)
+            continue;
+
+        // a spell with a higher rank in the spell chain is left to the chain (RemoveSpell would remove that rank too)
+        if (sSpellMgr->GetNextSpellInChain(spellId))
+            continue;
+
+        if (HasHigherRankPetTeachSpell(spellId))
+            superseded.push_back(spellId);
+    }
+
+    for (uint32 spellId : superseded)
+        RemoveSpell(spellId, false, false, true);
 }
 
 void Player::RemoveSpell(uint32 spell_id, bool disabled /*= false*/, bool learn_low_rank /*= true*/, bool suppressMessaging /*= false*/)
@@ -20449,6 +20505,7 @@ bool Player::LoadFromDB(ObjectGuid guid, CharacterDatabaseQueryHolder const& hol
     GetSession()->GetCollectionMgr()->LoadCharacterData();
 
     LearnSpecializationSpells();
+    RemoveSupersededPetTeachSpells();
 
     _LoadGlyphs(holder.GetPreparedResult(PLAYER_LOGIN_QUERY_LOAD_GLYPHS));
     _LoadAuras(holder.GetPreparedResult(PLAYER_LOGIN_QUERY_LOAD_AURAS), holder.GetPreparedResult(PLAYER_LOGIN_QUERY_LOAD_AURA_EFFECTS), time_diff);
