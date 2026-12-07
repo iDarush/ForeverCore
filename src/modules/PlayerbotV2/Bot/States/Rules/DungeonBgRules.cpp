@@ -129,7 +129,7 @@ bool LegacyVendorFire(BotSnapshotView const& s, BotAI& ai,
 void RegisterDungeonBgRules(IdleRuleRegistry& r)
 {
     {
-        // A grouped bot can use a recipe from its bags while its leader is stopped.
+        // A bot that stands still out of combat uses a recipe from its bags, a grouped one too (idle:autoact_dispatch never runs for it).
         IdleRule rule;
         rule.name = "idle:learn_recipe";
         rule.priority = 991;

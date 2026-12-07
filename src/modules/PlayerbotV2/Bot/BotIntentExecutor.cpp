@@ -464,8 +464,10 @@ struct IntentVisitor
         if (!bot)
             return Result::InvalidTarget;
         Item* recipe = bot->GetItemByEntry(i.item_entry);
-        if (!recipe || recipe->GetTemplate()->GetClass() != ITEM_CLASS_RECIPE)
-            return reply(Result::InvalidTarget, fmt::format("I don't have recipe item {} in my bags.", i.item_entry));
+        if (!recipe)
+            return reply(Result::InvalidTarget, fmt::format("I don't have item {} in my bags.", i.item_entry));
+        if (recipe->GetTemplate()->GetClass() != ITEM_CLASS_RECIPE)
+            return reply(Result::InvalidTarget, fmt::format("Item {} in my bags is not a recipe.", i.item_entry));
 
         ItemTemplate const* proto = recipe->GetTemplate();
         uint32 const required = proto->GetRequiredSkillRank();

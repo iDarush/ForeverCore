@@ -149,7 +149,7 @@ enum class Conjured : std::uint8_t { None, Water, Food };
 inline std::uint32_t ParseRecipeItem(std::string_view text)
 {
     std::string arg = detail::Squeeze(text);
-    if (!arg.empty() && arg.back() == '.')
+    while (!arg.empty() && (arg.back() == '.' || arg.back() == '!' || arg.back() == ' '))
         arg.pop_back();
     if (arg.empty())
         return 0;
