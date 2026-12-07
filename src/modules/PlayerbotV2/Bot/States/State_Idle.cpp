@@ -22076,33 +22076,6 @@ bool AutoactDispatch(BotSnapshotView const& s, BotAI& ai,
             }
         }
 
-        // ---- Auto-learn Recipe items in bag ----
-        // Recipe items (ItemTemplate.Class == 9 / ITEM_CLASS_RECIPE) teach a
-        // profession recipe when used. Without this rule a bot's bag fills
-        // up with looted recipes that go unused. Per-entry 5min cooldown
-        // via ActionKind::LearnRecipe absorbs server-side rejections (level
-        // / skill / class requirement, already known) — once accepted the
-        // item is consumed and the entry never reappears.
-        if (!s.raw().movement.is_mounted && !s.is_casting() && !s.in_combat())
-        {
-            const uint32 lr_now_ms = GameTime::GetGameTimeMS();
-            for (auto const& it : s.raw().inventory.bag_items)
-            {
-                if (it.guid.IsEmpty()) continue;
-                if (it.is_quest_item) continue;
-                if (it.item_class != /*ITEM_CLASS_RECIPE*/ 9) continue;
-                const uint64 lr_key = uint64(it.entry);
-                if (ai.action_recently_tried(BotAI::ActionKind::LearnRecipe,
-                                              lr_key, lr_now_ms))
-                    continue;
-                emit.emit(UseItemByEntryIntent{it.entry, ObjectGuid::Empty});
-                ai.note_action_retry(BotAI::ActionKind::LearnRecipe,
-                                     lr_key, lr_now_ms);
-                ai.set_last_rule_fired("idle:learn_recipe");
-                return true;
-            }
-        }
-
         // ---- Disenchant green+ items ----
         // Spell 13262 (Disenchanting). Enchanters turn unwanted uncommon+
         // gear into dust/essence/shards. Two cases qualify:

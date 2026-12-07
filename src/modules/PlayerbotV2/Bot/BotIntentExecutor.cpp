@@ -39,6 +39,8 @@
 #include "ObjectAccessor.h"
 #include "GameTime.h"
 #include "Log.h"
+#include "Item.h"
+#include "ItemTemplate.h"
 #include "Bot/DrainOrder.h"
 #include "Bot/Quest/CompanionQuest.h"
 #include "Bot/Quest/QuestRefusal.h"
@@ -450,6 +452,39 @@ struct IntentVisitor
     Result operator()(ResetCooldownsIntent const&)     { return api.reset_all_cooldowns(); }
     Result operator()(TradeDeclineIntent const& i)     { return i.accept ? api.trade_with(i.owner, i.gift, i.from_owner) : api.decline_trade(); }
     Result operator()(UseItemByEntryIntent const& i)   { return api.use_item_by_entry(i.item_entry, i.target); }
+    Result operator()(LearnRecipeIntent const& i)
+    {
+        auto reply = [&](Result result, std::string const& text)
+        {
+            if (!i.reply_to.empty())
+                api.whisper(i.reply_to, text);
+            return result;
+        };
+        Player* bot = api.player();
+        if (!bot)
+            return Result::InvalidTarget;
+        Item* recipe = bot->GetItemByEntry(i.item_entry);
+        if (!recipe || recipe->GetTemplate()->GetClass() != ITEM_CLASS_RECIPE)
+            return reply(Result::InvalidTarget, fmt::format("I don't have recipe item {} in my bags.", i.item_entry));
+
+        ItemTemplate const* proto = recipe->GetTemplate();
+        uint32 const required = proto->GetRequiredSkillRank();
+        uint32 const skill = bot->GetSkillValue(proto->GetRequiredSkill());
+        if (skill < required)
+            return reply(Result::Locked, fmt::format("This recipe needs skill {}. I have {}.", required, skill));
+
+        InventoryResult const canUse = bot->CanUseItem(recipe);
+        if (canUse == EQUIP_ERR_NONE)
+            return reply(Result::Locked, "I already know that recipe.");
+        if (!bot->IsAlive() || bot->IsInCombat() || bot->IsMounted() || bot->IsNonMeleeSpellCast(false) ||
+            bot->isMoving() || bot->GetTradeData())
+            return reply(Result::Locked, "Ask again when I'm alive, out of combat, on foot, standing still, and finished casting or trading.");
+        if (canUse != EQUIP_ERR_OK)
+            return reply(Result::Locked, "I don't meet the requirements to use that recipe.");
+
+        Result const result = api.use_item_by_entry(i.item_entry);
+        return reply(result, result == Result::Ok ? "I'll try to learn it now." : "I can't use it right now. Ask me again.");
+    }
     Result operator()(UseItemIntent const& i)          { return api.use_item_by_slot(i.bag, i.slot, i.target); }
     Result operator()(LootIntent const& i)              { return api.loot_corpse(i.corpse_or_object, i.quest_only); }
     Result operator()(InteractWithNpcIntent const& i)  { return api.interact_with_npc(i.npc); }

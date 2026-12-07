@@ -8,6 +8,7 @@
 #pragma once
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -144,6 +145,21 @@ inline Request ParseRequest(std::string_view text, std::uint32_t max_count)
 }
 
 enum class Conjured : std::uint8_t { None, Water, Food };
+
+inline std::uint32_t ParseRecipeItem(std::string_view text)
+{
+    std::string arg = detail::Squeeze(text);
+    if (!arg.empty() && arg.back() == '.')
+        arg.pop_back();
+    if (arg.empty())
+        return 0;
+    if (arg.starts_with("|") && (arg.find("|Hitem:") != std::string::npos || arg.find("|hitem:") != std::string::npos))
+        return ParseRequest("craft " + arg, MaxOrderItems).item_entry;
+
+    std::uint32_t entry = 0;
+    auto const [end, error] = std::from_chars(arg.data(), arg.data() + arg.size(), entry);
+    return error == std::errc{} && end == arg.data() + arg.size() ? entry : 0;
+}
 
 struct Option
 {

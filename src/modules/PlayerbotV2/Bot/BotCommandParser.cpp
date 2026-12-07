@@ -28,6 +28,7 @@
 #include "Raid/RaidEncounters.h"
 #include "OwnerPicks.h"
 #include "../Fleet/PlayerCraftOrders.h"
+#include "PlayerCraftOrder.h"
 #include "../Api/BotTradeShop.h"   // CountBagRot for "sell junk"
 #include "BotAddressResolver.h"
 #include "Placement.h"
@@ -3179,7 +3180,8 @@ bool BotCommandParser::DispatchSingle(Player* sender, Player* bot, std::string c
         !::Playerbot::V2::ClassifyGroupOrder(msg, Services::Config().behavior_owner_commands()))
     {
         std::string norm, why;
-        authorized = ::Playerbot::Bridge::SafeOrder(msg, norm, why);
+        authorized = ::Playerbot::Bridge::SafeOrder(msg, norm, why) ||
+            (direct && (norm == "learnrecipe" || norm.starts_with("learnrecipe ")));
     }
     bool const handled = authorized && DispatchSingleImpl(sender, bot, msg);
     // A whispered order the bot may not take was dropped without a word, so the player could not tell it from a broken command
@@ -3647,7 +3649,9 @@ static bool OrderTalentCode(Player* sender, Player* bot, std::string const& n)
 bool BotCommandParser::DispatchSingleImpl(Player* sender, Player* bot, std::string const& msg)
 {
     if (!IsAuthorized(sender, bot)) return false;
-    const std::string normalized = Normalize(msg);
+    std::string normalized = Normalize(msg);
+    if (normalized == "/learnrecipe" || normalized.starts_with("/learnrecipe ") || normalized.starts_with("/learnrecipe\t"))
+        normalized.erase(0, 1);
     if (normalized.empty()) return false;
     const ParsedCommand parsed = SplitArgs(normalized);
     const std::string& cmd = parsed.verb;
@@ -10497,6 +10501,17 @@ done_dispel:
         if (shown == 0)
             Push(bot, WhisperIntent{sender->GetName(),
                 fmt::format("Findname: no bag items match '{}'.", needle)});
+        return true;
+    }
+    if (cmd == "learnrecipe" && t_direct_whisper)
+    {
+        uint32 const entry = V2::PlayerCraft::ParseRecipeItem(parsed.tail);
+        if (!entry)
+            Push(bot, WhisperIntent{sender->GetName(), "Use: learnrecipe <recipe item link or ID>."});
+        else if (!Push(bot, LearnRecipeIntent{entry, sender->GetName()}))
+            Push(bot, WhisperIntent{sender->GetName(), "I can't use it right now. Ask me again."});
+        else
+            ++t_whisper_replies; // The world-thread intent sends the reply after checking the item.
         return true;
     }
     if (cmd == "useitem" && args.size() >= 1)

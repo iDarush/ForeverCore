@@ -115,6 +115,7 @@ struct FollowIntent          { ObjectGuid leader; float distance; float angle_ra
 // ---- Items / loot ----
 struct UseItemIntent         { uint8 bag, slot; ObjectGuid target; };
 struct UseItemByEntryIntent  { uint32 item_entry; ObjectGuid target; };
+struct LearnRecipeIntent     { uint32 item_entry; std::string reply_to; };
 struct EquipItemIntent       { uint8 from_bag, from_slot; uint8 to_slot; };
 struct GiveItemIntent        { uint32 item_entry; uint16 count; };                        // conjure-to-bags (profession tool at its station)
 struct LearnSpellIntent      { uint32 spell_id; };                                        // teach a spell (starter recipe at a craft station)
@@ -697,7 +698,7 @@ using IntentBody = std::variant<
     HunterPetIntent, QueueIntent, HousingIntent,
     // Economy buy-side wrapper (#4B). Nests EconomyOp::* sub-ops; one
     // top-level alternative keeps IntentBody under MSVC's visitor limit.
-    EconomyIntent
+    EconomyIntent, LearnRecipeIntent
 >;
 
 struct Intent
@@ -726,7 +727,7 @@ inline size_t IntentKind(Intent const& i) { return i.body.index(); }
 // wedge read as "Dismount | ServerRefused" — diagnosed as the wrong bug on
 // 2026-06-10). The static_asserts force this list to be updated whenever an
 // alternative is added to / removed from IntentBody.
-static_assert(std::variant_size_v<IntentBody> == 105,
+static_assert(std::variant_size_v<IntentBody> == 106,
               "IntentBody changed — update IntentKindName() below to match.");
 inline char const* IntentKindName(size_t kind)
 {
@@ -771,7 +772,7 @@ inline char const* IntentKindName(size_t kind)
         "Guild",
         "Chat", "Mail", "Auction", "Vendor",
         "HunterPet", "Queue", "Housing",
-        "Economy",
+        "Economy", "LearnRecipe",
     };
     static_assert(std::size(kNames) == std::variant_size_v<IntentBody>,
                   "kNames out of sync with IntentBody");

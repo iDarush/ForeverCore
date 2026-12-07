@@ -15,6 +15,7 @@
 #include "Bot/BotSnapshotView.h"
 #include "Bot/BotIntentEmitter.h"
 #include "Bot/States/MaintainHelpers.h"
+#include "ItemTemplate.h"
 
 namespace Playerbot {
 
@@ -54,7 +55,7 @@ bool BgDispatchFire(BotSnapshotView const& s, BotAI& ai,
 // Wraps the extracted `can_autoact` cascade: quest execution rules,
 // engage_nearby_mob, travel cascade (walk_to_taxi/fly_to_taxi/use_portal/
 // hearth_to_distant_goal/cast_self_teleport/unstick/etc.), mount_for_travel,
-// wander_to_*/travel_to_*, crafting suite (craft_bandage/learn_recipe/
+// wander_to_*/travel_to_*, crafting suite (craft_bandage/
 // disenchant/prospect/mill/craft_skillup), and the random wander rule.
 // Body lives in State_Idle.cpp; this rule fires from the BOTTOM-of-tick
 // dispatch (priority < 700) at the very top of that band so its sub-rules
@@ -80,6 +81,32 @@ bool AutoactDispatchFire(BotSnapshotView const& s, BotAI& ai,
     return true;
 }
 
+bool LearnRecipeGate(BotSnapshotView const& s, BotAI&, GroupSnapshotView const&, uint32)
+{
+    return s.is_alive() && !s.in_combat() && !s.is_casting() && !s.is_moving() &&
+        !s.is_mounted() && !s.is_stunned() && !s.is_rooted() && !s.on_transport() && !s.is_in_instance() &&
+        !s.in_battleground() && !s.is_swimming() && !s.is_in_damaging_liquid() &&
+        !s.has_trade_request() && s.victim().IsEmpty() && !s.current_target_hostile() && s.attackers_count() == 0;
+}
+
+bool LearnRecipeFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&,
+                     BotIntentEmitter& emit, uint32 now_ms)
+{
+    constexpr auto action = BotAI::ActionKind::LearnRecipe;
+    for (auto const& item : s.bag_items())
+    {
+        if (item.guid.IsEmpty() || item.is_quest_item || item.item_class != ITEM_CLASS_RECIPE ||
+            ai.action_recently_tried(action, item.entry, now_ms))
+            continue;
+        if (!emit.emit(LearnRecipeIntent{item.entry, {}}))
+            return false;
+        ai.note_action_retry(action, item.entry, now_ms);
+        ai.set_last_rule_fired("idle:learn_recipe");
+        return true;
+    }
+    return false;
+}
+
 // ---------- idle:legacy_vendor_dispatch ----------
 bool LegacyVendorGate(BotSnapshotView const& s, BotAI&,
                       GroupSnapshotView const&, uint32)
@@ -101,6 +128,16 @@ bool LegacyVendorFire(BotSnapshotView const& s, BotAI& ai,
 
 void RegisterDungeonBgRules(IdleRuleRegistry& r)
 {
+    {
+        // A grouped bot can use a recipe from its bags while its leader is stopped.
+        IdleRule rule;
+        rule.name = "idle:learn_recipe";
+        rule.priority = 991;
+        rule.min_interval_ms = 2000;
+        rule.gate = &LearnRecipeGate;
+        rule.fire = &LearnRecipeFire;
+        r.register_rule(std::move(rule));
+    }
     // Priority 720 / 718 — top-of-tick band. A bot in a dungeon or BG
     // preempts almost every other rule (only survival / swim_stuck / etc.
     // fire higher). The two are mutually exclusive in practice.

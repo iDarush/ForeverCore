@@ -42,3 +42,7 @@ A rollback script is kept next to the fix in `C:\Users\idaru\Projects\ForeverCor
 Characters on the same game account receive new mail with items or gold immediately. The Classic baseline on this branch delayed those messages by one hour. Player mail with items or gold sent to another game account still uses `MailDeliveryDelay`.
 
 Bots send crafted items through `PlayerbotAPI::mail_send_item`, which uses zero delay. Returned mail with items follows `MailDraft::SendReturnToSender` and can still use `MailDeliveryDelay`. The instant-delivery rule for new mail does not change delivery times already recorded in the database.
+
+## Learn traded profession recipes in a group
+
+Grouped bots can learn recipe items from their bags while standing still out of combat. Whisper `learnrecipe 5771` or `learnrecipe [recipe item link]` to ask a bot to use a specific recipe. The bot checks its bags, skill, and current activity before trying to use the item.

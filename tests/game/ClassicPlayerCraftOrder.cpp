@@ -23,6 +23,17 @@
 
 using namespace Playerbot::V2::PlayerCraft;
 
+TEST_CASE("LearnRecipe accepts a recipe item ID or item link", "[playercraft]")
+{
+    CHECK(ParseRecipeItem("5771") == 5771);
+    CHECK(ParseRecipeItem(" 5771. ") == 5771);
+    CHECK(ParseRecipeItem("|cffffffff|Hitem:5771::::::::|h[Pattern: Red Linen Bag]|h|r.") == 5771);
+    CHECK(ParseRecipeItem("|cnIQ1:|Hitem:5771::::::::|h[Pattern: Red Linen Bag]|h|r") == 5771);
+    CHECK(ParseRecipeItem("|cffffd000|Henchant:6686|h[Red Linen Bag]|h|r") == 0);
+    CHECK(ParseRecipeItem("5771 x4") == 0);
+    CHECK(ParseRecipeItem("4294967296") == 0);
+}
+
 TEST_CASE("PlayerCraftOrder: parsing a craft order", "[playercraft]")
 {
     SECTION("not a craft order")
