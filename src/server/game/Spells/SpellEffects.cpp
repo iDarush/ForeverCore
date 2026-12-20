@@ -3212,6 +3212,13 @@ void Spell::EffectSummonObjectWild()
     go->SetRespawnTime(duration > 0 ? duration/IN_MILLISECONDS : 0);
     go->SetSpellId(m_spellInfo->Id);
 
+    // Party-only spellcaster GOs (e.g. Mage portals) check GetOwnerGUID() in GameObject::Use.
+    // Match EffectTransmitted: set owner GUID without Unit::AddGameObject so the portal survives
+    // if the mage zones through it first, while RemoveFromOwner() cleans it up safely on despawn.
+    if (go->GetGoType() == GAMEOBJECT_TYPE_SPELLCASTER)
+        if (Unit* unitCaster = GetUnitCasterForEffectHandlers())
+            go->SetOwnerGUID(unitCaster->GetGUID());
+
     ExecuteLogEffectSummonObject(effectInfo->Effect, go);
 
     // Wild object not have owner and check clickable by players
