@@ -12,6 +12,7 @@
 #include "../Bot/BotSnapshotView.h"
 #include "../Bot/Gear/OwnedGearPolicy.h"
 #include "../Group/GroupSnapshot.h"
+#include "../Group/GroupSnapshotBuilder.h"   // IsSittingWithDrink: the samples' drinking
 #include "../Api/ClassicSpec.h"
 #include "../Api/ClassicSupplies.h"
 #include "../Bot/World/HunterPetsByRace.h"
@@ -270,9 +271,14 @@ struct Run
     std::uint32_t attack_run_ms = 0;     // run_ms of the Attack order
     std::uint32_t newcomers_next_ms = 0;  // run_ms of the next look at the hostiles near the raid before the order (LogNewcomers)
     bool tank_probe_done = false;        // the tanks' state a few seconds into the fight was logged
-    std::uint32_t owner_skull_next_ms = 0;   // run_ms of the next look at the owner's skull (PlayOwnerSkull)
-    ObjectGuid owner_skull;                  // the enemy the runner last put the skull on
     bool stand_in_detached = false;      // the stand-in logic is off and the runner plays it
+    std::uint32_t stand_in_rez_seen_ms = 0;  // run_ms the detached stand-in's rez offer was first seen (0: none up)
+    // PlayStandIn: where the main tank walked (a point every ~3 y, the newest last), and how long the stand-in has stood still while
+    // behind it. A follow the navmesh cannot path stands the stand-in still; then it walks the tank's own footsteps, as a player does.
+    std::deque<Position> tank_trail;
+    float stand_in_last_x = 0.f, stand_in_last_y = 0.f, stand_in_last_z = 0.f;
+    std::uint32_t stand_in_still_s = 0;
+    bool stand_in_on_trail = false;
     // ScenarioDef::player_lead: the stand-in leader's walk and orders (PlayLeader).
     std::vector<::Playerbot::DungeonAdvice::ProgressionPoint> lead_route;
     std::size_t lead_wp = 0;              // the route point he walks to next
@@ -330,6 +336,9 @@ std::vector<std::unique_ptr<Run>> g_runs;
 std::size_t g_parallel = 1;        // runs started together by one wave of runall (1) / runbatch (5)
 bool g_halt_on_fail = false;       // runbatch: a wave with a FAIL stops the batch (the next wave waits for the fix)
 bool g_wave_failed = false;
+// runsweep: no waves. A finished run's slot is refilled at once with the next queued scenario on a map no running squad is on (two
+// squads in one map would share NoteCreatureKilled, which names a run by its map), and a FAIL stops nothing.
+bool g_rolling = false;
 
 // The name of a squad member in a slot: slot 0 keeps the catalogue's name (the characters that already exist), the others carry the
 // slot's letter after the first two letters ("Scnwarrior" -> "Scbnwarrior"), so no name is a substring of another slot's.
@@ -582,6 +591,23 @@ bool StageMember(Run& run, Member& m)
         // and was out of mana in the first pulls (0.1.24 rfc_oggleflint and wc_cobrahn healer_oom).
         if (uint32 const unlearned = ::Playerbot::API(p).unlearn_spells_above_level())
             TC_LOG_INFO("playerbot.v2", "[scenario] {} {}: {} spells above level {} unlearned", def.name, m.def.name, unlearned, def.level);
+        // And the gear: a piece worn above the new level stayed on, and the next login's inventory load refused it and mailed it to the
+        // character ("There were problems with equipping item(s)"): 186 such mails on the five Scn characters by 12-11, nearly all raid
+        // trinkets, rings and necks from the level-60 rows that a low-level row has no pick to replace. They come off here; the setup
+        // pipeline and the regear fill the slots for the level.
+        uint32 removed = 0;
+        for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
+        {
+            Item* worn = p->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+            if (!worn || !worn->GetTemplate() || p->CanUseItem(worn->GetTemplate()) != EQUIP_ERR_CANT_EQUIP_LEVEL_I)
+                continue;
+            TC_LOG_INFO("playerbot.v2", "[scenario] {} {}: took off {} (slot {}, needs level {})", def.name, m.def.name, worn->GetEntry(),
+                        uint32(slot), uint32(worn->GetTemplate()->GetBaseRequiredLevel()));
+            p->DestroyItem(INVENTORY_SLOT_BAG_0, slot, true);
+            ++removed;
+        }
+        if (removed)
+            p->AutoUnequipOffhandIfNeed();
         m.kit_learned = false;
     }
     // The pipeline's SetLevel step returns early for a bot already at the level (levelled just above, or by an earlier run), so it
@@ -2032,6 +2058,44 @@ void DetachStandIn(Run& run)
     TC_LOG_INFO("playerbot.v2", "[scenario] {} plays {} like a player: its logic is detached, it follows the tank and attacks the tank's target", run.def->name, p->GetName());
 }
 
+// A detached stand-in is a player, and a player whose body a healer raises clicks Accept on the offer. Its bot logic, which accepts
+// for bots (State_Dead AcceptRezIntent), is off, so nobody answered: maraudon_full_tanklead dfull-1211 stalled 120 s with the group on
+// "dungeon_hold: waiting for a dead member" round the rogue's body and the priest at full mana (the offer stood, so no healer cast
+// again). Accepted 2 s after it is seen, as a player takes a moment to click, through the same path as the client's answer.
+void AcceptStandInRez(Run& run)
+{
+    Player* p = StandIn(run);
+    if (!p || !run.stand_in_detached || p->IsAlive() || !p->IsResurrectRequested())
+    {
+        run.stand_in_rez_seen_ms = 0;
+        return;
+    }
+    if (!run.stand_in_rez_seen_ms)
+    {
+        run.stand_in_rez_seen_ms = run.run_ms ? run.run_ms : 1u;
+        return;
+    }
+    if (run.run_ms < run.stand_in_rez_seen_ms + 2000u)
+        return;
+    TC_LOG_INFO("playerbot.v2", "[scenario] {} {} accepts the rez offer like a player", run.def->name, p->GetName());
+    p->ResurrectUsingRequestData();
+    run.stand_in_rez_seen_ms = 0;
+}
+
+// A player's client answers every teleport the server sends it. The detached stand-in is off the bot registry, and the world update
+// answers teleports only for registered bots, so nobody answered it: an accepted rez teleports to the healer's spot first and raises
+// the body only once that teleport is answered (Player::ResurrectUsingRequestData, DELAYED_RESURRECT_PLAYER). bfd_full_tanklead b58
+// (15 Dec): Scnrogue "accepted the rez offer" every 3 s for minutes, stayed dead, and the group stalled on waiting_for=member_dead.
+// Every update, as the world update does for bots.
+void AckStandInTeleport(Run& run)
+{
+    if (!run.stand_in_detached)
+        return;
+    if (Player* p = StandIn(run))
+        if (p->IsBeingTeleported())
+            ::Playerbot::V2::DriveTeleportAck(p);
+}
+
 // One second of a player who only follows the main tank and attacks what the tank attacks (or what is attacking him).
 void PlayStandIn(Run& run)
 {
@@ -2039,6 +2103,16 @@ void PlayStandIn(Run& run)
     Player* tank = MainTank(run);
     if (!p || !run.stand_in_detached || run.def->player_lead || !p->IsAlive() || !tank || tank == p || p->HasUnitState(UNIT_STATE_CASTING))
         return;
+    // The tank's footsteps, a point every 3 y or more (two minutes of walk at most), on the stand-in's map only.
+    if (tank->GetMap() == p->GetMap())
+    {
+        if (run.tank_trail.empty() || run.tank_trail.back().GetExactDist(tank->GetPosition()) >= 3.f)
+            run.tank_trail.push_back(tank->GetPosition());
+        while (run.tank_trail.size() > 300)
+            run.tank_trail.pop_front();
+    }
+    else
+        run.tank_trail.clear();
     Unit* target = tank->IsInCombat() ? tank->GetVictim() : nullptr;
     if (!target || !target->IsAlive() || !p->IsValidAttackTarget(target))
     {
@@ -2062,8 +2136,41 @@ void PlayStandIn(Run& run)
     }
     if (p->GetVictim())
         p->AttackStop();
-    if (p->GetDistance(tank) > 10.f || p->GetMotionMaster()->GetCurrentMovementGeneratorType() != FOLLOW_MOTION_TYPE)
-        if (p->GetDistance(tank) > 6.f)
+    float const moved = std::hypot(p->GetPositionX() - run.stand_in_last_x, p->GetPositionY() - run.stand_in_last_y);
+    run.stand_in_last_x = p->GetPositionX();
+    run.stand_in_last_y = p->GetPositionY();
+    run.stand_in_last_z = p->GetPositionZ();
+    float const tank_d = p->GetDistance(tank);
+    run.stand_in_still_s = (tank_d > 12.f && moved < 1.f) ? run.stand_in_still_s + 1u : 0u;
+    // The follow stands still 12 y and more behind the tank for 3 s (gnomeregan_full_tanklead dfull-1211: the rogue never left the
+    // landing, 84 y behind at 30 s, while the tank walked on): the navmesh path to the tank is not there. A player walks where he saw
+    // the tank walk: the trail point nearest him, then on along it, a few steps at a time, straight (each step is ground the tank
+    // stood on 3-9 y apart). Back to the plain follow once he is within 10 y.
+    if (run.stand_in_on_trail && tank_d <= 10.f)
+        run.stand_in_on_trail = false;
+    if (!run.stand_in_on_trail && run.stand_in_still_s >= 3u && run.tank_trail.size() >= 2)
+    {
+        run.stand_in_on_trail = true;
+        TC_LOG_INFO("playerbot.v2", "[scenario] {} {} stands {:.0f} y behind the tank with no way to follow: walks the tank's trail "
+                    "({} points)", run.def->name, p->GetName(), tank_d, run.tank_trail.size());
+    }
+    if (run.stand_in_on_trail)
+    {
+        std::size_t nearest = 0;
+        float best = 1e9f;
+        for (std::size_t i = 0; i < run.tank_trail.size(); ++i)
+            if (float const d = p->GetExactDist(run.tank_trail[i]); d < best)
+            {
+                best = d;
+                nearest = i;
+            }
+        std::size_t const next = std::min(nearest + 3, run.tank_trail.size() - 1);
+        Position const& w = run.tank_trail[next];
+        p->GetMotionMaster()->MovePoint(0, w.GetPositionX(), w.GetPositionY(), w.GetPositionZ(), /*generatePath=*/ false);
+        return;
+    }
+    if (tank_d > 10.f || p->GetMotionMaster()->GetCurrentMovementGeneratorType() != FOLLOW_MOTION_TYPE)
+        if (tank_d > 6.f)
             p->GetMotionMaster()->MoveFollow(tank, 3.0f);
 }
 
@@ -2200,61 +2307,6 @@ std::string LeadNotReady(Run& run, Player* p)
         }
     }
     return {};
-}
-
-// The owner's skull in a fight whose script lets the DPS hit only his skull (Script::Fight::skullOnly, Majordomo). In the owner's group he
-// rotates the skull himself; a bot-only squad has nobody to do it, and with no skull the DPS stand by design: release-0130 mc_majordomo
-// 8304ad94, every mage, warlock and hunter did 0 damage in the first 90 s (raid:drop_target / raid:switch_target, a new pick and a drop
-// every tick) while the healers ran dry, wipe at 476 s. Once the attack is ordered the runner plays the owner: the skull goes on an
-// engaged, living enemy of the fight, first entry of the kill order first (the Healers, then the Elites), the most hurt one in it, and
-// stays there until that enemy dies. Nothing else of the owner's plan is played (no sheep icons): the bot logic is not touched.
-void PlayOwnerSkull(Run& run)
-{
-    constexpr uint8 kSkull = 7;
-    constexpr float kFightReach = 120.f;   // the room: the fight's enemies within this of the main tank
-    if (!run.order_sent || run.run_ms < run.owner_skull_next_ms)
-        return;
-    run.owner_skull_next_ms = run.run_ms + 1000u;
-    ::Playerbot::Raid::Script::Fight const* fight = ::Playerbot::Raid::Script::FightFor(run.def->map, run.def->goal_entry);
-    if (!fight || !fight->skullOnly)
-        return;
-    Player* lead = MainTank(run);
-    if (!lead)
-        for (Member const& m : run.members)
-            if (Player* p = Find(m.id); p && p->IsAlive())
-            {
-                lead = p;
-                break;
-            }
-    Group* group = lead ? lead->GetGroup() : nullptr;
-    if (!group || !lead->GetMap())
-        return;
-    ObjectGuid const current = group->GetTargetIcon(kSkull);
-    if (!current.IsEmpty())
-        if (Creature const* c = ObjectAccessor::GetCreature(*lead, current); c && c->IsAlive())
-            return;
-    Creature* best = nullptr;
-    std::size_t bestRank = 99;
-    for (auto const& [guid, c] : lead->GetMap()->GetObjectsStore().Data.FindContainer<Creature>())
-    {
-        if (!c || !c->IsAlive() || !c->IsInCombat() || c->IsInEvadeMode() || !c->IsHostileTo(lead) || !lead->IsWithinDist(c, kFightReach))
-            continue;
-        std::size_t const rank = ::Playerbot::Raid::Script::RankOf(*fight, c->GetEntry());
-        if (rank == 99)
-            continue;
-        if (!best || rank < bestRank || (rank == bestRank && (c->GetHealthPct() < best->GetHealthPct() ||
-            (c->GetHealthPct() == best->GetHealthPct() && c->GetGUID().GetCounter() < best->GetGUID().GetCounter()))))
-        {
-            best = c;
-            bestRank = rank;
-        }
-    }
-    if (!best || best->GetGUID() == run.owner_skull)
-        return;
-    group->SetTargetIcon(kSkull, best->GetGUID(), lead->GetGUID());
-    run.owner_skull = best->GetGUID();
-    TC_LOG_INFO("playerbot.v2", "[scenario] {} the owner's skull goes on {} ({}, {}) at {:.0f} % health, {} s into the run", run.def->name,
-                best->GetName(), best->GetEntry(), best->GetGUID().GetCounter(), best->GetHealthPct(), run.run_ms / 1000u);
 }
 
 // One second of the owner leading his bots through a dungeon.
@@ -3726,6 +3778,9 @@ void Sample(Run& run, std::vector<ScenarioSample>& out)
         }
         if (p->GetPowerType() == POWER_MANA && p->GetMaxPower(POWER_MANA) > 0)
             s.mana_pct = 100.f * float(p->GetPower(POWER_MANA)) / float(p->GetMaxPower(POWER_MANA));
+        s.drinking = ::Playerbot::GroupSnapshotBuilder::IsSittingWithDrink(p);   // the tank-lead mana_hold check (bug 648)
+        if (run.def->limits.under_floor_ms && s.alive)
+            s.under_floor = ::Playerbot::BotMovement::UnderModelFloor(p, s.floor_z);   // bug 652
         if (run.def->limits.water_under_ms || run.def->limits.water_flips || run.def->limits.water_noswim_ms)
         {
             float swim_z = 0.f;
@@ -3849,7 +3904,44 @@ void StartNext()
         TC_LOG_INFO("playerbot.v2", "[scenario_all] the last wave had a FAIL: the batch stops here with {} scenario(s) not started; fix, then `runbatch` again", g_queue.size());
         g_queue.clear();
     }
-    if (g_all && g_runs.empty())
+    if (g_all && g_rolling)
+    {
+        while (!g_queue.empty() && g_runs.size() < g_parallel)
+        {
+            std::set<std::uint32_t> maps_in_use;
+            std::set<int> slots_in_use;
+            for (auto const& r : g_runs)
+            {
+                if (r->def)
+                    maps_in_use.insert(r->def->map);
+                slots_in_use.insert(r->slot);
+            }
+            auto pick = g_queue.end();
+            for (auto it = g_queue.begin(); it != g_queue.end(); ++it)
+            {
+                ScenarioDef const* d = FindScenario(*it);
+                if (!d || !maps_in_use.count(d->map))
+                {
+                    pick = it;
+                    break;
+                }
+            }
+            if (pick == g_queue.end())
+                break;   // every queued one is on a map in use: it starts when that squad is done
+            std::string const name = *pick;
+            g_queue.erase(pick);
+            int slot = 0;
+            while (slots_in_use.count(slot))
+                ++slot;
+            std::string error;
+            if (BeginScenario(name, slot, error))
+                continue;
+            std::string const line = fmt::format("{} FAIL cannot start: {}", name, error);
+            g_summary.push_back(line);
+            TC_LOG_INFO("playerbot.v2", "[scenario_all] {}", line);
+        }
+    }
+    else if (g_all && g_runs.empty())
     {
         g_wave_failed = false;
         while (!g_queue.empty() && g_runs.size() < g_parallel)
@@ -3869,6 +3961,7 @@ void StartNext()
     if (g_all && g_runs.empty() && g_queue.empty())
     {
         g_all = false;
+        g_rolling = false;
         std::size_t pass = 0;
         for (std::string const& l : g_summary)
             if (l.find(" PASS") != std::string::npos)
@@ -3939,6 +4032,7 @@ bool Start(std::string const& name, std::string& error)
     g_all = false;
     g_queue.clear();
     g_parallel = 1;
+    g_rolling = false;
     return BeginScenario(name, 0, error);
 }
 
@@ -3977,9 +4071,70 @@ static bool StartWaves(std::string const& filter, std::size_t parallel, bool hal
         if (ScenarioDef const* d = FindScenario(n); d && (d->arrive_near_entry || d->full_clear))
             parallel = 1;
     g_parallel = parallel;
+    g_rolling = false;
     g_halt_on_fail = halt_on_fail && parallel > 1;
     g_wave_failed = false;
     g_all = true;
+    StartNext();
+    return true;
+}
+
+bool StartSweep(std::string const& filter, std::size_t size, std::string& error)
+{
+    if (!g_runs.empty())
+    {
+        error = fmt::format("scenario '{}' is already running", g_runs.front()->def->name);
+        return false;
+    }
+    // The filter: comma-separated name parts; a name is taken when it holds one of the plain parts (all names when there is none) and
+    // none of the parts written with a leading '!' ("_full_tanklead,!st_full,!ubrs_full").
+    std::vector<std::string> want, skip;
+    std::size_t at = 0;
+    while (at <= filter.size())
+    {
+        std::size_t const comma = filter.find(',', at);
+        std::string part = filter.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+        if (!part.empty())
+        {
+            if (part[0] == '!')
+            {
+                if (part.size() > 1)
+                    skip.push_back(part.substr(1));
+            }
+            else
+                want.push_back(part);
+        }
+        if (comma == std::string::npos)
+            break;
+        at = comma + 1;
+    }
+    g_queue.clear();
+    g_summary.clear();
+    for (ScenarioDef const& d : ScenarioCatalogue())
+    {
+        std::string const n = d.name;
+        bool take = want.empty() ? (d.arrive_near_entry == 0) : false;
+        for (std::string const& w : want)
+            if (n.find(w) != std::string::npos)
+                take = true;
+        for (std::string const& k : skip)
+            if (n.find(k) != std::string::npos)
+                take = false;
+        // A raid (forty bots) is never run beside other squads: a sweep is for the five-man runs.
+        if (take && d.arrive_near_entry == 0 && d.squad.size() <= 5)
+            g_queue.push_back(n);
+    }
+    if (g_queue.empty())
+    {
+        error = "no five-man scenario matches '" + filter + "'";
+        return false;
+    }
+    g_parallel = std::clamp<std::size_t>(size ? size : 4, 1, 8);
+    g_rolling = true;
+    g_halt_on_fail = false;
+    g_wave_failed = false;
+    g_all = true;
+    TC_LOG_INFO("playerbot.v2", "[scenario_all] sweep of {} scenario(s), {} side by side", g_queue.size(), g_parallel);
     StartNext();
     return true;
 }
@@ -4061,6 +4216,7 @@ static void TickRun(Run& run, std::uint32_t diff_ms)
                 LogPlace(run, Find(m.id), when);
         }
     }
+    AckStandInTeleport(run);
     if (run.step_acc_ms < kStepMs)
         return;
     run.step_acc_ms = 0;
@@ -4971,8 +5127,8 @@ static void TickRun(Run& run, std::uint32_t diff_ms)
                 run.tank_probe_done = true;
                 LogTankProbe(run, "6 s into the fight");
             }
+            AcceptStandInRez(run);
             PlayStandIn(run);
-            PlayOwnerSkull(run);
             if (run.def->goal == ScenarioGoalKind::FollowRoute)
                 PlayRoute(run);
             else

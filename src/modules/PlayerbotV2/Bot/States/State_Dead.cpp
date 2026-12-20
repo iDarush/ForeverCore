@@ -16,6 +16,7 @@
 // sickness and the corpse run entirely.
 
 #include "StateBase.h"
+#include <algorithm>
 #include "Bot/BotAI.h"
 #include "Bot/BotSnapshotView.h"
 #include "Bot/BotTextMgr.h"
@@ -218,8 +219,17 @@ void DispatchDead(BotAI& ai,
     constexpr uint32 kEncounterWaitMs = 900000u;
     const bool encounter_wait = snapshot.is_in_raid() && snapshot.is_encounter_in_progress() && !wipe && !release_ordered &&
                                 !owner_released && !snapshot.is_ghost();
-    const uint32 release_cap = encounter_wait ? kEncounterWaitMs
+    uint32 release_cap = encounter_wait ? kEncounterWaitMs
         : raid_wait ? raid_wait_ms : (group_can_rez ? kGroupRezWaitMs : kPreReleaseStallMs);
+    // The rez wait after a boss fight counts from the fight's end, not from the death: a raider held through the fight did not
+    // release the moment the boss died while a living healer could still rez it (MC Lucifron 2026-12-10: a warlock dead 34 s into
+    // the fight released 1 s after the kill, with both healers alive and drinking, and came back outside on map 0).
+    if (encounter_wait)
+        ai.set_encounter_held(true);
+    else if (ai.encounter_held() && ai.encounter_end_dead_ms() == 0)
+        ai.set_encounter_end_dead_ms(dead_for ? dead_for : 1u);
+    if (!encounter_wait && group_can_rez && !wipe && !release_ordered && !owner_released && ai.encounter_end_dead_ms() != 0)
+        release_cap = std::max(release_cap, ai.encounter_end_dead_ms() + kGroupRezWaitMs);
     // Wipe chatter: once 80% of the raid on this map is dead, one corpse in
     // four says so, at most once per 600 s across the fleet (the owner: 1 in 4,
     // 600 s). Party chat, the same helper as the rez thanks above.
@@ -666,6 +676,32 @@ void DispatchDead(BotAI& ai,
             (cmap_chk != 0 && cmap_chk == snapshot.map_id() && cinst_chk != binst_chk);
         if (!cross_map_chk)
         {
+            // A ghost at a graveyard that mobs stand on (the Mount Hyjal graveyard by 4954,-1872 among Forgotten Soldiers and
+            // Eternal Sentries: grindmove2, 12-14, bots stood up there and died again 8-16 s later, 65% of 943 deaths in the hour)
+            // walks out of their reach first, as a player's ghost does, and stands up there: 35 y from the nearest one.
+            if (snapshot.is_ghost())
+            {
+                float gx, gy, gz;
+                snapshot.position(gx, gy, gz);
+                NearbyUnit const* threat = nullptr;
+                float threat_dsq = 30.0f * 30.0f;
+                for (auto const& u : snapshot.raw().combat.nearby_enemies)
+                {
+                    if (!u.guid.IsCreature() || u.hp <= 0 || u.no_xp_kill || u.is_pacified || u.untargetable) continue;
+                    float const tdsq = (u.x - gx) * (u.x - gx) + (u.y - gy) * (u.y - gy);
+                    if (tdsq < threat_dsq) { threat_dsq = tdsq; threat = &u; }
+                }
+                if (threat)
+                {
+                    float ax = gx - threat->x, ay = gy - threat->y;
+                    float const alen = std::sqrt(ax * ax + ay * ay);
+                    if (alen > 0.1f) { ax /= alen; ay /= alen; } else { ax = 1.f; ay = 0.f; }
+                    float const step = 35.0f - std::sqrt(threat_dsq) + 2.0f;
+                    emit.move_to(gx + ax * step, gy + ay * step, gz, /*run*/ true);
+                    ai.set_last_rule_fired("dead:spirit_resurrect_clear_of_camp");
+                    return;
+                }
+            }
             // Re-arm via ghost_since_ms_ so we emit at most once per ~5s
             // window instead of every tick while the async resurrect lands.
             // (ghost_since_ms_ is otherwise the corpse-run no-progress timer;

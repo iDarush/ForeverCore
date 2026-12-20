@@ -1209,6 +1209,64 @@ TEST_CASE("ScenarioMonitor: a leading tank that holds a trash pull for mana fail
             if (f.kind == ScenarioFailKind::ManaHold) ++n;
         REQUIRE(n == 1);
     }
+    SECTION("a hold for a healer under the mark it drinks to passes; one over it fails")
+    {
+        l.pull_ready_mana_pct = 60.f;
+        ScenarioMonitor dry(l);
+        ScenarioMonitor full(l);
+        for (std::uint32_t t = 0; t <= 20000; t += 1000)
+        {
+            auto squad = Squad(-100.f + float(t) * 0.001f, -500.f);
+            squad[0].mana_hold = t >= 5000;
+            squad[1].mana_pct = 25.f + float(t) * 0.001f;   // 25 % drinking up to 45 %: held the whole time
+            dry.Feed(t, squad, true);
+            squad[1].mana_pct = 70.f;
+            full.Feed(t, squad, true);
+        }
+        REQUIRE_FALSE(Has(dry, ScenarioFailKind::ManaHold));
+        REQUIRE(Has(full, ScenarioFailKind::ManaHold, "Tank"));
+    }
+    SECTION("bug 648: a hold for a low caster or for anyone still drinking passes; the same hold with both full fails")
+    {
+        l.pull_ready_mana_pct = 60.f;
+        ScenarioMonitor low_mage(l);
+        ScenarioMonitor drinking(l);
+        ScenarioMonitor full(l);
+        for (std::uint32_t t = 0; t <= 20000; t += 1000)
+        {
+            auto squad = Squad(-100.f + float(t) * 0.001f, -500.f);
+            squad[0].mana_hold = t >= 5000;
+            squad[1].mana_pct = 90.f;
+            squad[2].mana_pct = 30.f + float(t) * 0.001f;   // the mage at 30 %, drinking up
+            low_mage.Feed(t, squad, true);
+            squad[2].mana_pct = 80.f;                       // the mage at 80 %, still sitting with its drink
+            squad[2].drinking = true;
+            drinking.Feed(t, squad, true);
+            squad[2].drinking = false;
+            full.Feed(t, squad, true);
+        }
+        REQUIRE_FALSE(Has(low_mage, ScenarioFailKind::ManaHold));
+        REQUIRE_FALSE(Has(drinking, ScenarioFailKind::ManaHold));
+        REQUIRE(Has(full, ScenarioFailKind::ManaHold, "Tank"));
+    }
+    SECTION("dfull-1211: the hold said for a second or two after the last drinker stands up passes; one that stays fails")
+    {
+        l.pull_ready_mana_pct = 60.f;
+        ScenarioMonitor stale(l);
+        ScenarioMonitor stays(l);
+        for (std::uint32_t t = 0; t <= 20000; t += 1000)
+        {
+            auto squad = Squad(-100.f + float(t) * 0.001f, -500.f);
+            squad[1].mana_pct = t < 8000 ? 80.f + float(t) * 0.001f : 96.f;   // the priest drinks to 95 % and stands up at 8 s
+            squad[1].drinking = t < 8000;
+            squad[0].mana_hold = t >= 2000 && t <= 10000;                     // the tank says "waiting for mana" until 10 s
+            stale.Feed(t, squad, true);
+            squad[0].mana_hold = t >= 2000;                                   // the tank never lets go
+            stays.Feed(t, squad, true);
+        }
+        REQUIRE_FALSE(Has(stale, ScenarioFailKind::ManaHold));
+        REQUIRE(Has(stays, ScenarioFailKind::ManaHold, "Tank"));
+    }
     SECTION("off unless the scenario asks")
     {
         ScenarioMonitor m(Limits());
@@ -1219,5 +1277,80 @@ TEST_CASE("ScenarioMonitor: a leading tank that holds a trash pull for mana fail
             m.Feed(t, squad, true);
         }
         REQUIRE_FALSE(Has(m, ScenarioFailKind::ManaHold));
+    }
+}
+
+TEST_CASE("ScenarioMonitor: a bot under a room's floor fails under_floor after its window, once (bug 652)", "[scenariomonitor]")
+{
+    ScenarioLimits l = Limits();
+    l.under_floor_ms = 5000;
+
+    SECTION("under the floor 5 s fails, once")
+    {
+        ScenarioMonitor m(l);
+        for (std::uint32_t t = 0; t <= 20000; t += 1000)
+        {
+            auto squad = Squad(-100.f + float(t) * 0.001f, -500.f);
+            squad[4].under_floor = t >= 3000;
+            squad[4].floor_z = 81.18f;
+            m.Feed(t, squad, true);
+        }
+        REQUIRE(Has(m, ScenarioFailKind::UnderFloor, "Hunter"));
+        int n = 0;
+        for (ScenarioFailure const& f : m.failures())
+            if (f.kind == ScenarioFailKind::UnderFloor) ++n;
+        REQUIRE(n == 1);
+    }
+    SECTION("outside the room's box it is no fault (a corridor under a ceiling)")
+    {
+        ScenarioLimits boxed = l;
+        boxed.under_floor_boxes = { { true, 0.f, 50.f, 0.f, 50.f, 0.f, 50.f } };
+        ScenarioMonitor m(boxed);
+        for (std::uint32_t t = 0; t <= 20000; t += 1000)
+        {
+            auto squad = Squad(-100.f + float(t) * 0.001f, -500.f);
+            squad[4].under_floor = true;
+            m.Feed(t, squad, true);
+        }
+        REQUIRE_FALSE(Has(m, ScenarioFailKind::UnderFloor));
+    }
+    SECTION("inside the room's box under the floor's height fails with no model over it (a gap), and stays a failure on a kill-is-pass run")
+    {
+        ScenarioLimits boxed = l;
+        boxed.kill_is_pass = true;
+        boxed.under_floor_boxes = { { true, 300.f, 400.f, 300.f, 400.f, -10.f, 10.f }, { true, -200.f, 0.f, -600.f, -400.f, -10.f, 10.f } };
+        ScenarioMonitor m(boxed);
+        for (std::uint32_t t = 0; t <= 20000; t += 1000)
+        {
+            auto squad = Squad(-100.f + float(t) * 0.001f, -500.f);
+            for (auto& s : squad) s.z = 50.f;    // the others on the floor, over the box
+            squad[0].z = 0.f;                    // the tank down in it
+            m.Feed(t, squad, true);
+        }
+        m.DemoteToWarningsOnGoal();
+        REQUIRE(Has(m, ScenarioFailKind::UnderFloor, "Tank"));
+        REQUIRE_FALSE(Has(m, ScenarioFailKind::UnderFloor, "Mage"));
+    }
+    SECTION("a short drop through a gap and back up passes")
+    {
+        ScenarioMonitor m(l);
+        for (std::uint32_t t = 0; t <= 20000; t += 1000)
+        {
+            auto squad = Squad(-100.f + float(t) * 0.001f, -500.f);
+            squad[4].under_floor = (t / 1000u) % 6u < 4u;   // 4 s under, 2 s up, again
+            m.Feed(t, squad, true);
+        }
+        REQUIRE_FALSE(Has(m, ScenarioFailKind::UnderFloor));
+    }
+    SECTION("off unless the scenario asks")
+    {
+        ScenarioMonitor m(Limits());
+        for (std::uint32_t t = 0; t <= 20000; t += 1000)
+        {
+            auto squad = Squad(-100.f + float(t) * 0.001f, -500.f);
+            for (auto& s : squad) s.under_floor = true;
+            m.Feed(t, squad, true);
+        }
+        REQUIRE_FALSE(Has(m, ScenarioFailKind::UnderFloor));
     }
 }

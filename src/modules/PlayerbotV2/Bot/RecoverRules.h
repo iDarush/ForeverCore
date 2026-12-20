@@ -34,8 +34,21 @@ inline bool MemberFightBlocksRecovery(float dist2)
 //     the follow got up walks with the group instead of dropping back down at the next pause.
 constexpr int kLedDrinkBelowManaPct = 60;
 constexpr int kLedEatBelowHpPct = 55;
+// The healer of a player's five-man the leading tank stops for on trash: out of mana, the "oom" a healer says. Above it the tank pulls
+// on (no top-up waits, GitHub #23); below it the group stands, so the healer's drink (it waits for a still group) can start.
+constexpr int kLedHealerOomManaPct = 25;
+constexpr int kLedHealerOomDoneManaPct = 80;
+// The leading tank of a player's five-man ("lead on") waits for mana on trash only for a healer this dry: it then holds the pull until
+// the healer has drunk back to kLedDrinkBelowManaPct (State_Idle's pull gate). With no trash wait at all the tank pulled pack after
+// pack, the healer never had the 5 s out of combat it needs to sit down, and went dry (tanklead-1206 AFTER, Sunken Temple: the
+// priest at 25 % then 1 %, healer_oom, the tank dead in the Atal'ai Deathwalker room). A player's tank waits for an "oom" healer too.
+// Since bug 648 a bot healer is waited for from kLedDrinkBelowManaPct (LedMemberHoldsPull below), so this mark is the one for a PLAYER
+// healer who has not sat down to drink: the tank waits for an "oom" player healer as well, not for one at 31-59 %.
+constexpr int kLedTrashHealerManaPct = 30;
 constexpr unsigned kLedResitMs = 20000;
-constexpr unsigned kLedAnchorStillMs = 3000;   // the player stood this long: the group has stopped
+// The player stood this long: the group has stopped. 3 s on top of the 5 s combat-flicker gate kept a player's bots standing for most of
+// the pause after a fight (TheOlz, Discord 2026-12-15: "they often wait a few seconds after dropping combat to decide to drink").
+constexpr unsigned kLedAnchorStillMs = 1500;
 
 struct LedRestInputs
 {
@@ -93,6 +106,56 @@ inline bool LedMaySitDown(LedRestInputs const& in)
     if (in.since_stood_ms < kLedResitMs)
         return false;
     return in.since_anchor_moved_ms >= kLedAnchorStillMs;
+}
+
+// The rest leash: a player's bot that already sits with food or a drink is not stood up by the follow the moment he walks on. It stays
+// down while he is within kLedRestLeashYd and for at most kLedRestLeashMs after he set off, then gets up and catches up (TheOlz, Discord
+// 2026-12-15: "they break it almost as soon as I move ... with AzerothCore bots I can run away a bit and they continue drinking").
+// The follow, the slot move and the recall stand down for it (State_InGroup's movement_owned_elsewhere); a mob on the group still
+// stands the bot up first (ingroup:stand_to_defend).
+constexpr float kLedRestLeashYd = 28.0f;
+constexpr unsigned kLedRestLeashMs = 10000;
+
+struct LedRestLeashInputs
+{
+    bool resting = false;              // eating or drinking now
+    float anchor_dist_yd = 0.f;        // how far the player / anchor the bot follows is
+    unsigned since_walk_off_ms = 0;    // since he first moved during this rest (0: he has not moved since the bot sat)
+    int mana_pct = -1;                 // -1: no mana
+    int hp_pct = 100;
+};
+
+// Does the bot keep its seat this tick (the follow leaves it alone)?
+inline bool LedRestKeepsSeat(LedRestLeashInputs const& in)
+{
+    if (!in.resting)
+        return false;
+    if (in.since_walk_off_ms == 0)   // he has not moved since the bot sat: the rest rule's own hold decides
+        return true;
+    // Drinking or eating runs to full (PickRecovery's 95 %), so no early stand-up mark here: the leash alone ends it.
+    return in.anchor_dist_yd <= kLedRestLeashYd && in.since_walk_off_ms < kLedRestLeashMs;
+}
+
+// "Tank leads" in a five-man: the mana wait before a pull. GitHub #23 took the trash wait out, because the 90 % party mark stopped the group
+// at nearly every pack; 81712ebbc5 brought it back for a nearly dry healer (kLedTrashHealerManaPct). Karrz 2026-12-10 took VempirE's idea on
+// bug 648: the tank pulled on while the bot healer and the casters were low or still sitting with a drink. A member holds the pull when it
+// is a bot mana user (healer or not) under the mark its own drink starts at (kLedDrinkBelowManaPct), or anyone, bot or player, who sits
+// with a drink and is not yet at kLedDrinkDoneManaPct. A player who is not drinking watches his own mana; only a nearly dry player healer
+// holds the tank (kLedTrashHealerManaPct, State_Idle's pull gate).
+constexpr int kLedDrinkDoneManaPct = 95;           // PickRecovery's to_full mark: a player's bots drink to here
+// One drink from empty to kLedDrinkDoneManaPct, with the sit-down and the stand-up: the wait for a caster's drink ends after this. A caster
+// with nothing to drink is not waited on longer. The healer's wait keeps the five-man healer cap (Classic::kPullReadyDungeonHealerHoldCapMs).
+// lead648-1210 r2 on dev (10 Dec): a level 15 mage drank from 1 % and stood at 79 % when 30 s ran out; empty to 95 % is about 36 s.
+constexpr unsigned kLedDpsDrinkHoldCapMs = 45000;
+
+// mana_pct < 0: the member has no mana.
+inline bool LedMemberHoldsPull(bool is_bot, int mana_pct, bool drinking)
+{
+    if (mana_pct < 0)
+        return false;
+    if (drinking && mana_pct < kLedDrinkDoneManaPct)
+        return true;
+    return is_bot && mana_pct < kLedDrinkBelowManaPct;
 }
 
 } // namespace Playerbot::Classic

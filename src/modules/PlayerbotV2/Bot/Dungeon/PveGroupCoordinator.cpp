@@ -1660,18 +1660,38 @@ void PveGroupCoordinator::PlanMarkOrders(uint64 group_low, uint32 map_id, bool i
                 }
                 if (pick.IsEmpty() && pack.size() >= 3 && new_hold_ok)
                 {
-                    // Mobs nobody tanks first (they are on a member), then the lowest guid so every plan chooses the same one.
+                    // Mobs nobody tanks first (they are on a member), then a mob that fights from range (a caster, or one standing
+                    // more than kCcRangedYd from the member it hits: an archer or caster the tank's pack does not bring to him), then
+                    // the lowest guid so every plan chooses the same one. Players sheep the shooters: the tank holds the melee, the
+                    // ranged mobs stand back and shoot him or the healer (Discord RU 112, 12-13: "no control of the ranged mobs").
+                    constexpr float kCcRangedYd = 10.0f;
+                    auto const fights_from_range = [&](NearbyUnit const& u) -> bool
+                    {
+                        if (u.is_ranged_caster)
+                            return true;
+                        auto tv = by_low.find(u.victim.GetCounter());
+                        if (tv == by_low.end() || !tv->second->src)
+                            return false;
+                        float const dx = u.x - tv->second->src->x, dy = u.y - tv->second->src->y;
+                        return dx * dx + dy * dy > kCcRangedYd * kCcRangedYd;
+                    };
                     NearbyUnit const* best = nullptr;
                     bool best_loose = false;
+                    bool best_ranged = false;
                     for (NearbyUnit const* u : pack)
                     {
                         if (!holdable(*u)) continue;
                         auto tv = by_low.find(u->victim.GetCounter());
                         bool const loose = tv == by_low.end() || !tv->second->tank;
-                        if (!best || (loose && !best_loose) || (loose == best_loose && u->guid.GetCounter() < best->guid.GetCounter()))
+                        bool const ranged = fights_from_range(*u);
+                        bool const better = !best || (loose != best_loose ? loose
+                                                    : ranged != best_ranged ? ranged
+                                                    : u->guid.GetCounter() < best->guid.GetCounter());
+                        if (better)
                         {
                             best = u;
                             best_loose = loose;
+                            best_ranged = ranged;
                         }
                     }
                     if (best)
@@ -3778,8 +3798,11 @@ void PveGroupCoordinator::PlanSightPull(uint64 bkey, uint64 group_low, uint32 ma
     Map* map = tank->GetMap();
     if (!map || !map->IsDungeon())
         return end("not in an instance");
-    // A player in the group leads where it fights (the player, or a scenario's stand-in for one).
-    if (Group const* grp = tank->GetGroup())
+    // A player in the group leads where it fights (the player, or a scenario's stand-in for one), unless the player has handed the
+    // lead to the tank ("lead on", BotAI::TankLead): then the tank's pulls are the group's, and this is one of them. st_full 10 Dec
+    // (tank lead): an Atal'ai High Priest of a pulled pack stayed 32 y off casting at the tank, no line-of-sight pull came because a
+    // player was in the group, and the tank walked out to it into the next pack.
+    if (Group const* grp = tank->GetGroup(); grp && !tank_ai->tank_lead_engaged())
         for (GroupReference const& r : grp->GetMembers())
             if (Player const* m = r.GetSource(); m && Scenario::PlaysAsHuman(m))
                 return end("a player is in the group");

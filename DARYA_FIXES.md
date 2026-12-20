@@ -1,6 +1,6 @@
 # Darya's custom fixes
 
-Branch `darya-fixes` on the fork [iDarush/ForeverCore](https://github.com/iDarush/ForeverCore) (upstream: [Karrz1/ForeverCore](https://github.com/Karrz1/ForeverCore), also known as `Karrz1/TrinityCore`). Based on `forever-bots` at `d997ff5b`.
+Branch `review/bot-recipe-fixes` on the fork [iDarush/ForeverCore](https://github.com/iDarush/ForeverCore) (upstream: [Karrz1/ForeverCore](https://github.com/Karrz1/ForeverCore), also known as `Karrz1/TrinityCore`). Based on `forever-bots` at `a85b1695`.
 
 These SQL files live in `sql/custom/world/` so a new worldserver image (see `docker/Dockerfile`) picks them up on first start after a rebuild. They are safe to run again. They do **not** apply themselves to an already-running database: apply them by hand, then reload the matching table in the worldserver console (no container restart).
 
@@ -60,7 +60,7 @@ Grouped bots can learn recipe items from their bags while standing still out of 
 
 - **Symptom:** With the hunter pet dead and not in the world (after a relog, a ship or a teleport), Revive Pet finished its cast but the pet came back as a corpse at 0 health, and a second cast was needed.
 - **Cause:** `Spell::EffectResurrectPet` summoned the dead pet from the database, but the load is asynchronous, so `GetPet()` was still empty and the effect returned before reviving anything.
-- **Fix:** The cast now passes the revive health percent through `Player::SummonPet` into `Pet::LoadPetFromDB`. The load callback then brings the pet in alive at that percent of its max health (instead of `JUST_DIED`) and saves it at once. A dead pet that is already in the world is revived as before.
+- **Fix:** Upstream now handles this case. The spell records the requested health percentage on the loading pet. After loading, `Pet::ReviveFromSpell` restores health and saves the pet. The same method handles a corpse already in the world.
 - **Apply:** Rebuild the worldserver image from this branch and restart worldserver. No DB part.
 ## Beast Training: no ghost ranks, and an "already learned" message
 

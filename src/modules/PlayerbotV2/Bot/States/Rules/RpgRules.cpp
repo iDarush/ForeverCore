@@ -35,11 +35,13 @@
 // (has_actionable_quest). Town presence and destinations come from
 // TownNpcIndex (world spawn data, vanilla service flags only).
 
+#include "Bot/WorldMountPace.h"
 #include "Bot/IdleRule.h"
 #include "Group/GroupSnapshot.h"
 #include "Bot/BotAI.h"
 #include "Bot/BotSnapshotView.h"
 #include "Bot/BotIntentEmitter.h"
+#include "Bot/LiveIdle.h"
 #include "Bot/BotIntent.h"
 #include "Bot/ClassicUpkeep.h"
 #include "Services.h"
@@ -319,7 +321,8 @@ bool Arrive(BotSnapshotView const& s, BotAI& ai, BotIntentEmitter& emit, NearbyU
             EMOTE_ONESHOT_EXCLAMATION, EMOTE_ONESHOT_QUESTION, EMOTE_ONESHOT_LAUGH, EMOTE_ONESHOT_POINT,
         };
         const uint32 e = kTalkEmotes[ai.rng().int_range(0, int32(std::size(kTalkEmotes)))];
-        emit.perform_emote(e, live ? live->guid : ObjectGuid::Empty);
+        if (LiveIdle::NpcGestureOk(s, now_ms))   // Playerbot.World.LiveIdle: live players rarely animate at NPCs
+            emit.perform_emote(e, live ? live->guid : ObjectGuid::Empty);
     }
     st.phase           = 2;
     st.phase_start_ms  = now_ms;
@@ -473,11 +476,12 @@ bool DriveTrip(BotSnapshotView const& s, BotAI& ai, BotIntentEmitter& emit, char
         return false;
     }
     if (!s.is_mounted() && !s.is_indoors() && d > 150.0f
-        && (st.last_mount_ms == 0 || now_ms - st.last_mount_ms > 30000u))
+        && (st.last_mount_ms == 0 || now_ms - st.last_mount_ms > 30000u) && ::Playerbot::V2::WorldMountPace::Ok(s, ai, now_ms))
     {
         st.last_mount_ms = now_ms;
         if (emit.mount_appropriate())
         {
+            ::Playerbot::V2::WorldMountPace::Note(s, ai, now_ms, ::Playerbot::V2::WorldMountPace::RpgTrip);
             ai.set_last_rule_fired(tag);
             return true;
         }

@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+class Item;
 class Player;
 struct ItemTemplate;
 namespace Playerbot { struct BotSnapshot; }
@@ -82,6 +83,9 @@ bool OwnedMatchOwnerActive();
 // Playerbot.OwnedGear.AllowedModes: the gear modes the server lets owners choose (Owned::ParseAllowedModes; default every mode).
 uint32 OwnedAllowedModes();
 int32 OwnedOwnerSlack();
+// The item level a level-cap companion's ceiling never drops below for a poorly geared owner (Playerbot.Gear.Owned.CapFloor,
+// default Owned::kRaidReadyFloor 76 = Molten Core / Onyxia).
+int32 OwnedCapFloor();
 // The configured ceiling a level-cap companion would have without the owner's gear (Playerbot.Gear.MaxTier / RaidIlvlCap).
 int32 OwnedConfiguredCap();
 // Role score of an item for a below-cap companion, quality adjusted (Owned::QualityAdjusted); -100000 when unwearable for the role.
@@ -120,6 +124,17 @@ bool RaidGearActive(uint8 level);
 int32 LiveRaidIlvlCap();
 // The same ceiling for world bots (Playerbot.World.Gear.MaxTier, default 1 = item level 76).
 int32 LiveWorldIlvlCap();
+// False for a piece above Playerbot.Gear.MaxQuality (default 3, blue): no bot path hands a bot one (the auction house scan too).
+bool GearQualityAllowed(ItemTemplate const* tpl);
+// The same for a generated piece, by wearer: an owned or hired bot at the level cap may also take up to
+// Playerbot.Gear.Owned.CapMaxQuality (default 4, epic: raid-level gear, Karrz 12-15); world bots and bots below the cap keep MaxQuality.
+bool GearQualityAllowed(ItemTemplate const* tpl, GearGenerationContext const& ctx);
+// Playerbot.Gear.LivePool (default 1): the per-slot picks come from what live players wear.
+bool LiveGearPoolOn();
+// A ring or trinket pick that the piece worn in the other ring / trinket slot keeps out: the same unique-equipped item, or one that
+// shares a one-equipped limit category with it (Rune of Duty 21566 / Rune of Perfection 21568). Player::CanEquipItem refuses it with
+// error 68 / 90 on every pass while the twin stays worn, so the regear and gear heal leave the slot as it is.
+bool BlockedByTwinSlot(Player const* p, uint8 slot, ItemTemplate const* tpl);
 // A world bot's piece that is above its limits: effective item level over the world cap, or an epic in a slot this bot's share
 // of epics (Playerbot.World.Gear.EpicPercent, by bot id and slot) does not cover. Such a piece is replaced by the regear pass.
 bool WorldGearOver(ItemTemplate const* tpl, uint8 level, uint64 bot_id, uint8 slot);
@@ -131,9 +146,10 @@ bool WorldPvpSet(uint64 bot_id);
 // raid role score and its 10% rule at the level cap, the older stat-weight rule below it); an item link
 // (|Hitem:ID:...|h[name]|h) or a name = that bag item, worn if usable whatever its score (PvP items refused).
 // Fills `picks` with the equip swaps to emit and returns the whisper text ("Name: equipped [x] (+ilvl 8), ..." /
-// "Name: nothing better in my bags").
+// "Name: nothing better in my bags"). can_dual_wield: the bot knows Dual Wield ("equip <one-hander> off hand" needs it).
 struct EquipOrderPick { uint8 bag, slot, to_slot; uint32 entry; };
-std::string PlanEquipOrder(::Playerbot::BotSnapshot const& snap, std::string const& bot_name, std::string const& arg, std::vector<EquipOrderPick>& picks);
+std::string PlanEquipOrder(::Playerbot::BotSnapshot const& snap, std::string const& bot_name, std::string const& arg, std::vector<EquipOrderPick>& picks,
+                           bool can_dual_wield);
 
 // Bag-item upgrade test of the snapshot-side auto-equip rules at the level cap (RaidGearActive), the same decision
 // RaidRegearPass makes: the bagged item must be wearable PvE gear (no PvP item, effective item level <= kRaidIlvlCap) and
@@ -155,6 +171,15 @@ float LevellingArmorFactor(uint32 entry, uint8 cls, uint16 spec, uint8 level);
 // class's weapon style), not the main hand alone. True when no off hand is worn or the item is no two-hander. Item templates
 // and DB2 only, like RaidEquipUpgrade.
 bool TwoHandBeatsWornPair(uint8 cls, uint16 spec, uint8 level, uint32 bag_entry, uint32 cur_mainhand_entry, uint32 cur_offhand_entry);
+
+// Below the level cap, a caster's or healer's weapon slot (main hand, off hand, ranged): the levelling equip test (EquipFitScore)
+// reads only the twelve base stats and weapon damage, so spell power and +damage / +healing equip spells counted for nothing and
+// casters picked weapons as if they swung them (Discord 12-10). For them the role score decides (OwnedSlotScore, as for a
+// companion's levelling gear), and a two-hander has to beat the worn main hand and off hand together. 1: wear it, 0: keep the
+// worn piece, -1: not a caster's weapon slot (the caller's own test applies). The two scores go to bag_score / worn_score when
+// given (the [spell_weapon] log line). Item templates and DB2 only.
+int8 SpellWeaponUpgrade(uint8 cls, uint16 spec, uint8 level, uint8 slot, uint32 bag_entry, uint32 cur_entry, uint32 cur_offhand_entry,
+                        int32* bag_score = nullptr, int32* worn_score = nullptr);
 
 // A fishing pole: no weapon to the bots' own gear rules (bots do not fish). A worn one counts as an empty main hand, so any
 // weapon replaces it, and one in the bags is never put on by itself (a player gave "different gear sets" to a tank bot and it
@@ -180,6 +205,13 @@ void Initialize();
 // bot can fill given its class. Empty vector if generator not initialized
 // or no candidates exist.
 std::vector<GearItem> GenerateGearFor(GearGenerationContext const& ctx);
+
+// The random suffix a bot's new copy of `entry` is made with (::Playerbot::Gear::RoleSuffixFor for the bot's class and spec), 0 for
+// an item without one. Live players wear the random-suffix greens with a suffix; made without it the piece has no stats at all.
+uint32 BotSuffixFor(Player const* bot, uint32 entry);
+
+// Player::EquipNewItem, the piece made with BotSuffixFor's suffix before it is worn.
+Item* EquipNewBotItem(Player* bot, uint16 pos, uint32 entry);
 
 // Warrior and rogue (vanilla's only melee classes with a ranged attack; a paladin has no ranged item) wear a thrown
 // weapon in the ranged slot (Playerbot.Behavior.TankRangedWeapon): thrown is its own ammo, a bow or gun needs ammo

@@ -252,6 +252,12 @@ public:
     void   set_death_log_ms(uint32 ms) { death_log_ms_ = ms; }
     bool   wipe_logged() const { return wipe_logged_; }
     void   set_wipe_logged(bool v) { wipe_logged_ = v; }
+    // A raid corpse held through a boss fight: encounter_held_ is set while the hold is on, encounter_end_dead_ms_ is how long we
+    // had been dead when the fight ended (0 = not ended yet), so the rez wait after the fight counts from its end.
+    bool   encounter_held() const { return encounter_held_; }
+    void   set_encounter_held(bool v) { encounter_held_ = v; }
+    uint32 encounter_end_dead_ms() const { return encounter_end_dead_ms_; }
+    void   set_encounter_end_dead_ms(uint32 ms) { encounter_end_dead_ms_ = ms; }
     uint32 owner_wait_since_ms() const { return owner_wait_since_ms_; }
     void   set_owner_wait_since_ms(uint32 ms) { owner_wait_since_ms_ = ms; }
     float  portal_run_last_dist() const { return portal_run_last_dist_; }
@@ -301,6 +307,8 @@ public:
     {
         death_log_ms_ = 0;
         wipe_logged_ = false;
+        encounter_held_ = false;
+        encounter_end_dead_ms_ = 0;
         owner_wait_since_ms_ = 0;
         portal_run_last_dist_ = -1.0f;
         portal_run_since_ms_ = 0;
@@ -743,6 +751,41 @@ public:
     }
     bool follow_drop_blocked(uint32 now_ms) const { return now_ms < follow_drop_block_until_ms_.load(std::memory_order_relaxed); }
 
+    // Dry formation slot (row 651, the Western Strand dock): an owner-formation slot that lies in the water beside an owner on dry
+    // footing is moved to a dry point by the intent executor (API::formation_slot_walk -> DryFollowAngle), which notes its choice here.
+    // The bot's tick uses that point as its slot while the owner stands where he stood and the slot asked for is the same, so the bot
+    // walks to it, counts as arrived there and holds (before, it walked to the sea bed under the slot, swam ashore, and the formation
+    // stuck/fallback loop ran). Written on the world thread, read by the bot worker.
+    struct DrySlot
+    {
+        float asked_angle = 0.0f, asked_distance = 0.0f;   // the slot the formation asked for
+        float angle = 0.0f, distance = 0.0f;               // the dry one taken instead
+        float leader_x = 0.0f, leader_y = 0.0f, leader_o = 0.0f;
+        uint32 until_ms = 0;
+    };
+    static constexpr uint32 kDrySlotMs = 10000;
+    void note_dry_slot(DrySlot const& s)
+    {
+        std::lock_guard<std::mutex> lk(dry_slot_mtx_);
+        dry_slot_ = s;
+    }
+    // The dry slot for the formation slot asked for, with the owner where he was when it was chosen (within 1 y, facing within 0.1 rad).
+    bool dry_slot_for(float asked_angle, float asked_distance, float leader_x, float leader_y, float leader_o, uint32 now_ms,
+                      float& angle, float& distance) const
+    {
+        std::lock_guard<std::mutex> lk(dry_slot_mtx_);
+        DrySlot const& s = dry_slot_;
+        if (!s.until_ms || now_ms >= s.until_ms)
+            return false;
+        float const turn = std::fabs(std::remainder(leader_o - s.leader_o, 2.0f * float(M_PI)));
+        if (std::fabs(s.asked_angle - asked_angle) > 0.01f || std::fabs(s.asked_distance - asked_distance) > 0.1f || turn > 0.1f ||
+            std::hypot(leader_x - s.leader_x, leader_y - s.leader_y) > 1.0f)
+            return false;
+        angle = s.angle;
+        distance = s.distance;
+        return true;
+    }
+
     // Owner's steps (Fleet/OwnerTrail.h, PlayerbotV2.cpp DriveOwnerTrail): the world tick is walking the bot along the way its player went
     // (the run up the Blackrock Mountain chains and the jumps to the Spire ledge, where the navmesh has no route). Each move renews the
     // hold; while it lasts the bot's own tick moves nothing, so the follow does not pull it back under the chain. Written on the world
@@ -791,6 +834,11 @@ public:
     // The owner's Pull / Pull back reached this (non-pulling) bot: in a party the DPS then wait for his Attack, at most 6 s from the
     // tank's first hit (EvaluateThreatHold). 0 = never.
     void       note_owner_pull(uint32 now_ms) { owner_pull_ms_ = now_ms ? now_ms : 1u; }
+    // The leader sent this tank to pull ("pull" / "tank" with his selection, BotCommandParser): while that pull is the group's fight the
+    // tank counts as standing by the leader for the group's reach (GroupMemberSummary::sent_to_pull, GroupControl::SentPullActive).
+    // 0 = never.
+    void       note_sent_to_pull(uint32 now_ms) { sent_pull_ms_.store(now_ms ? now_ms : 1u, std::memory_order_relaxed); }
+    uint32     sent_pull_ms() const { return sent_pull_ms_.load(std::memory_order_relaxed); }
     uint32     owner_pull_ms() const { return owner_pull_ms_; }
     void       set_last_owner_name(std::string name) { last_owner_name_ = std::move(name); }
     std::string const& last_owner_name() const { return last_owner_name_; }
@@ -807,8 +855,8 @@ public:
     // handlers (world thread), read by the bot worker.
     FormationSpacing formation_spacing() const
     { return FormationSpacing(formation_spacing_.load(std::memory_order_relaxed)); }
-    // Choosing a preset drops any numeric spacing; a "distance <n>" order sets exact yards (memory only, like the
-    // preset), which then overrides the preset everywhere spacing is read.
+    // Choosing a preset drops any numeric spacing; a "distance <n>" order sets exact yards, which then overrides the
+    // preset everywhere spacing is read. Both are saved with the squad state (OwnerRegistry::SaveFormationSpacing).
     void set_formation_spacing(FormationSpacing s)
     {
         formation_spacing_.store(uint8(s), std::memory_order_relaxed);
@@ -974,6 +1022,8 @@ public:
             return OwnerStance::Passive;
         return set;
     }
+    // The stance as the owner ordered it, without a self bot's features: what is stored (BotCommandParser PersistOwnerOrders).
+    OwnerStance ordered_stance() const { return OwnerStance(orders_.stance.load(std::memory_order_relaxed)); }
     bool set_owner_stance(OwnerStance st) { return orders_.stance.exchange(uint8_t(st), std::memory_order_relaxed) != uint8_t(st); }
     // Starts no fight on its own: Defensive (Passive) or the full Passive (NoFight).
     bool owner_passive() const { OwnerStance const st = owner_stance(); return st == OwnerStance::Passive || st == OwnerStance::NoFight; }
@@ -996,7 +1046,7 @@ public:
         OwnerStance const st = owner_stance();
         return st == OwnerStance::Passive || (st == OwnerStance::Auto && human_led_instance);
     }
-    // Playerbot.Behavior.DungeonFlow + DungeonAutopilot: a human leads this 5-man (alive, same map, within 80 y; 30 s of
+    // Playerbot.Behavior.DungeonFlow + DungeonAutopilot: a human leads this 5-man or raid group (alive, same map, within 80 y; 30 s of
     // grace after he is lost), so the bots follow him and the autopilot stands down, except for a release window that
     // every owner order (release_owner_lead) opens (his own fight does not). Recomputed each tick (update_dungeon_autopilot_hold).
     bool human_lead_hold() const { return human_lead_hold_; }
@@ -1448,6 +1498,15 @@ public:
     {
         return !g.IsEmpty() && g == last_engage_target_ &&
                now_ms - last_engage_at_ms_ < last_engage_shield_ms_;
+    }
+    // The enemies a led melee bot's chase leash keeps it from walking after (State_InCombat CompanionChaseLeashed), worked out once per
+    // combat tick for every enemy out of its melee reach. BotIntentEmitter::start_attack refuses them, so no target pick (the rotation's
+    // loose-mob pickup, the group fight pick, the fallback) opens on a mob the gap-close drops again the next tick. Only the snapshot it
+    // was worked out for counts (`at_ms`).
+    void       set_chase_leashed(std::vector<ObjectGuid> mobs, uint32 at_ms) { chase_leashed_ = std::move(mobs); chase_leashed_at_ms_ = at_ms; }
+    bool       chase_leashed(ObjectGuid g, uint32 at_ms) const
+    {
+        return at_ms == chase_leashed_at_ms_ && std::find(chase_leashed_.begin(), chase_leashed_.end(), g) != chase_leashed_.end();
     }
 
     // ---- dungeon route-waypoint follow cursor ----
@@ -2473,6 +2532,28 @@ public:
     // between path segments / mob kills / snapshot ticks.
     uint32 last_moving_ms() const { return last_moving_ms_; }
     void   set_last_moving_ms(uint32 ms) { last_moving_ms_ = ms; }
+    // Playerbot.World.MountLongWalks: when this bot last mounted (or took a travel form) for a long walk; the next such mount waits
+    // kLongWalkMountGapMs (VendorRules.cpp ChunkedWalkToward).
+    // GrindMoveOn (idle:grind_roam): which of the grind spots near it the bot works now (a salt for the pick) and since when it has
+    // stood at that spot with nothing of its level left in reach.
+    uint32 grind_spot_salt() const { return grind_spot_salt_; }
+    void   next_grind_spot() { ++grind_spot_salt_; grind_spot_idle_since_ms_ = 0; }
+    uint32 grind_spot_idle_since_ms() const { return grind_spot_idle_since_ms_; }
+    void   set_grind_spot_idle_since_ms(uint32 ms) { grind_spot_idle_since_ms_ = ms; }
+    uint32 last_long_walk_mount_ms() const { return last_long_walk_mount_ms_; }
+    void   set_last_long_walk_mount_ms(uint32 ms) { last_long_walk_mount_ms_ = ms ? ms : 1u; }
+    // Playerbot.World.LiveIdle: the standstill (its last_moving_ms) idle:ambient_sit last rolled sit / lie down / stand for.
+    uint32 live_settle_rolled_for_ms() const { return live_settle_rolled_for_ms_; }
+    uint32 live_still_since_ms() const { return live_still_since_ms_; }
+    void   set_live_still_since_ms(uint32 ms) { live_still_since_ms_ = ms; }
+    void   set_live_settle_rolled_for_ms(uint32 ms) { live_settle_rolled_for_ms_ = ms; }
+    // Playerbot.World.LiveIdle craft batch (idle:live_craft): the recipe, casts left, when the next batch is due, when this one began,
+    // and whether its reagents were stocked.
+    struct LiveCraft { uint32 spell = 0; uint32 left = 0; uint32 next_due_ms = 0; uint32 started_ms = 0; uint32 last_cast_ms = 0; bool stocked = false; ObjectGuid last_item; };
+    LiveCraft&       live_craft()       { return live_craft_; }
+    uint32 live_fish_due_ms() const { return live_fish_due_ms_; }   // idle:live_fish_walk: when this bot's next capital fishing trip is due
+    void   set_live_fish_due_ms(uint32 ms) { live_fish_due_ms_ = ms; }
+    LiveCraft const& live_craft() const { return live_craft_; }
 
     // Throttle stamp for the `[quest_no_offers]` diagnostic in
     // BotSnapshotBuilder — we want one log line per bot per ~5s, not
@@ -2964,6 +3045,11 @@ public:
                                // portal that refused, its bosses not all dead yet, is not clicked every tick).
         DungeonDoorTalk = 62,  // target = the creature's entry. idle:dungeon_door_talk: the tank told a dungeon's door opener
                                // (advice.door_talks: Ironbark the Redeemed) to open the way: not again for the 5 min default.
+        OpenContainer   = 63,  // target = the item's guid_low (bit 62 set: the Pick Lock cast on it). idle:open_container: one try per
+                               // item per 5 min default, so a lock the bot can't pick or an item the server won't open is not retried
+                               // every tick.
+        QuestAreaTrigger = 64, // target = the AreaTrigger id. idle:quest_areatrigger:in: the bot inside an exploration trigger says so as a
+                               // client does (CMSG_AREA_TRIGGER), once per trigger per 5 s while the objective stays open.
     };
     static constexpr uint32 kActionRetryLockoutMs = 5u * 60u * 1000u;
     // Per-kind cooldown override — most actions use the 5 min default, but
@@ -3161,6 +3247,10 @@ public:
                 // 5s lets the retry land once the bot gains LoS; once durability
                 // recovers the critical_repair gate stops firing entirely, so a
                 // no-op RepairAll on already-full gear never spams.
+                return 5u * 1000u;
+            case ActionKind::QuestAreaTrigger:
+                // 5 s: the credit shows in the next snapshot and the rule moves on; a send the server did not credit (the bot at the
+                // volume's edge, a condition not met yet) is tried again soon, not after 5 min.
                 return 5u * 1000u;
             case ActionKind::DungeonHandDoor:
                 // 5 s, not the 5 min default: the click has no feedback to the rule, and a door the click did not open stays shut
@@ -3645,6 +3735,8 @@ private:
     bool   was_resting_ = false;
     uint32 rest_stood_ms_ = 0;
     uint32 last_resting_ms_ = 0;
+    uint32 rest_walk_off_ms_ = 0;   // the anchor first moved during this rest (0: not yet / not resting), Classic::LedRestKeepsSeat
+    bool   rest_follow_dropped_ = false;   // the rest leash dropped the FOLLOW generator for this rest
     std::vector<std::pair<ObjectGuid, uint32>> chase_unreachable_;   // target, until (ms)
     int32  rest_aura_left_ms_ = -1;
     std::atomic<bool> stay_return_set_{false};
@@ -3863,6 +3955,7 @@ private:
     std::atomic<SelfControl::Mask> self_features_{SelfControl::kAll};   // self_features(): SelfControl::Feature bits
     uint32         owner_attack_ms_       = 0;
     uint32         owner_pull_ms_         = 0;
+    std::atomic<uint32> sent_pull_ms_{0};
     std::string    last_owner_name_;
     uint8          formation_slot_        = 0;
     FormationType  formation_type_        = FormationType::Free;
@@ -3877,6 +3970,8 @@ private:
     std::atomic<uint32_t> follow_drop_since_ms_{0};
     std::atomic<uint32_t> follow_drop_fine_until_ms_{0};
     std::atomic<uint32_t> follow_drop_block_until_ms_{0};
+    mutable std::mutex dry_slot_mtx_;
+    DrySlot dry_slot_;
     std::atomic<uint32_t> owner_steps_until_ms_{0};
     bool           raid_map_party_hold_   = false;
     bool           owner_hold_            = false;   // an owner Stay / Hold is on: the autopilot walks nobody (update_dungeon_autopilot_hold)
@@ -4225,6 +4320,65 @@ public:
     // decision tuple changes for this bot.
     uint64 picker_choice_log_sig() const { return picker_choice_log_sig_; }
     void   set_picker_choice_log_sig(uint64 v) { picker_choice_log_sig_ = v; }
+
+    // The local quest objective the picker chose last (quest id, 0 = none). The picker keeps it while it is still a candidate
+    // unless another one is much nearer: two objectives at about the same straight-line distance flipped the choice twice a
+    // second while the bot's road bent away from the one it walked to (Alengi Willowshade, Stormwind, 8 Dec: 1,500 flips).
+    uint32 picker_local_quest() const { return picker_local_quest_; }
+    void   set_picker_local_quest(uint32 q) { picker_local_quest_ = q; }
+
+    // Auction house gear upgrades (idle:ah_buy_upgrade). The builder scans the house at most every kAhUpgradeScanMs and keeps the
+    // result for the builds in between (builder-written only). The rule remembers per equipment slot when it last bought a piece,
+    // so a bot doesn't buy a second piece for a slot while the first is still in the post (rule-written only).
+    static constexpr uint32 kAhUpgradeScanMs = 20000u;
+    uint32 ah_upgrade_scan_ms() const { return ah_upgrade_scan_ms_; }
+    uint32 ah_upgrade_scan_house() const { return ah_upgrade_scan_house_; }
+    std::vector<BotSnapshot::UpgradeListing> const& cached_upgrade_listings() const { return cached_upgrade_listings_; }
+    void set_ah_upgrade_scan(uint32 now_ms, uint32 house_id, std::vector<BotSnapshot::UpgradeListing> list)
+    {
+        ah_upgrade_scan_ms_ = now_ms == 0 ? 1u : now_ms;
+        ah_upgrade_scan_house_ = house_id;
+        cached_upgrade_listings_ = std::move(list);
+    }
+    static constexpr uint32 kAhUpgradeSlotHoldMs = 30u * 60u * 1000u;
+    bool ah_upgrade_slot_held(uint8 slot, uint32 now_ms) const
+    {
+        if (slot >= ah_upgrade_bought_ms_.size() || ah_upgrade_bought_ms_[slot] == 0) return false;
+        return now_ms - ah_upgrade_bought_ms_[slot] < kAhUpgradeSlotHoldMs;
+    }
+    void note_ah_upgrade_bought(uint8 slot, uint32 now_ms)
+    {
+        if (slot < ah_upgrade_bought_ms_.size())
+            ah_upgrade_bought_ms_[slot] = now_ms == 0 ? 1u : now_ms;
+    }
+    // Fishing (idle:fishing). The builder probes for water at most every kFishScanMs while the bot stays put and keeps the answer
+    // (builder-written only). The session (until, next, the pole's bag slot) is the rule's (rule-written only).
+    static constexpr uint32 kFishScanMs = 15000u;
+    struct FishScan
+    {
+        uint32 at_ms = 0; float x = 0.f, y = 0.f; uint32 cast = 0; bool water = false; float angle = 0.f;
+        bool spot = false; float sx = 0.f, sy = 0.f, sz = 0.f;   // the nearest known fishing water's shore (FishingState::spot)
+        uint32 spot_ms = 0; float spot_from_x = 0.f, spot_from_y = 0.f;   // when and where that search ran (once a minute, or 40 y on)
+        ObjectGuid pv_guid; uint32 pole_ms = 0; bool has_pole = false; uint32 pv_entry = 0, pv_item = 0, pv_price = 0; float pvx = 0.f, pvy = 0.f, pvz = 0.f;   // FishingState pole_*
+    };
+    FishScan& fish_scan() { return fish_scan_; }
+    struct FishSession
+    {
+        uint32 until_ms = 0;      // the session ends (0 = none)
+        uint32 next_ms = 0;       // no new session before
+        uint32 cast_ms = 0;       // the last cast went out
+        uint8  pole_bag = 0xFF, pole_slot = 0xFF;   // where the pole was: the weapon lands there when the pole goes in the hand
+        uint64 pole_guid = 0;
+        uint32 casts = 0;
+        uint32 walk_ms = 0;       // idle:fishing_walk set off for the water (0 = not walking there)
+        uint32 why_ms = 0;        // [fishing_why]: this bot was last counted (once a minute per bot)
+        uint32 buy_walk_ms = 0;   // idle:fishing_buy_pole set off for the vendor (0 = not on the way)
+        uint32 move_fail_ms = 0;  // the walk (to the water or the vendor) first found no way on; 0 = the last try moved
+        uint32 buy_ms = 0;        // the last pole buy went out: no other for a minute (the snapshot sees the pole up to 20 s late)
+    };
+    FishSession& fish_session() { return fish_session_; }
+    // [quest_party_why]: this bot was last counted (once a minute per bot).
+    uint32 quest_party_why_ms = 0;
 private:
     std::vector<BotSnapshot::CurrencyEntry>   cached_currencies_;
     std::vector<BotSnapshot::ReputationEntry> cached_reputations_;
@@ -4247,12 +4401,21 @@ private:
     int64_t          combat_exit_ms_      = 0;
     MoveCorroborate  move_corroborate_{};
     uint64           picker_choice_log_sig_ = 0;
+    uint32           picker_local_quest_ = 0;
+    uint32           ah_upgrade_scan_ms_ = 0;
+    uint32           ah_upgrade_scan_house_ = 0;
+    std::vector<BotSnapshot::UpgradeListing> cached_upgrade_listings_;
+    std::array<uint32, 19> ah_upgrade_bought_ms_{};   // EQUIPMENT_SLOT_END
+    FishScan         fish_scan_{};
+    FishSession      fish_session_{};
     bool   spellbook_diag_logged_   = false;
     uint8  spellbook_diag_level_    = 0;
     uint64 last_quest_log_signature_ = 0;
     ObjectGuid     last_engage_target_;
     uint32         last_engage_at_ms_ = 0;
     uint32         last_engage_shield_ms_ = 8000;
+    std::vector<ObjectGuid> chase_leashed_;   // see chase_leashed()
+    uint32         chase_leashed_at_ms_ = 0;
     // Committed route-waypoint cursor + the map it belongs to (self-invalidates
     // on map change). See dungeon_route_wp() for the anti-oscillation rationale.
     int32_t        dungeon_route_wp_ = -1;
@@ -4352,15 +4515,16 @@ private:
     int8   lateral_side_    = 0;
     uint32 lateral_side_ms_ = 0;
     // Ring buffer of recently shared quest IDs. Dedups the auto-share rule
-    // in State_InGroup so a single accepted quest doesn't get re-shared
-    // every tick. Single-id tracking would alternate sharing two quests
-    // forever (always sees "this quest != last shared one"). Capacity 16
-    // covers typical quest log of 25 with rotation tolerance — re-sharing
-    // a quest after it falls off the ring is harmless server-side (member
-    // either has it or refuses).
-    static constexpr size_t kSharedRingCap = 16;
-    std::array<uint32, kSharedRingCap> shared_ring_{};
-    size_t shared_ring_head_ = 0;
+    // in State_InGroup so a quest is shared once, not every tick. Each quest
+    // keeps the time it was shared and is not shared again for
+    // kShareAgainMs (a member who joined since gets it then). The old
+    // 16-slot ring let a bot with more than 16 shareable quests cycle
+    // through its log for ever: stress2 (12-09) logged 367,687 shares in
+    // 2 h, one bot sharing the same three quests about every 6 s.
+    static constexpr uint32 kShareAgainMs = 30u * 60u * 1000u;
+    static constexpr uint32 kSharePaceMs  = 3000u;   // one share per bot every 3 s at most
+    std::unordered_map<uint32, uint32> shared_at_ms_;
+    uint32 last_share_ms_ = 0;
     uint32 last_reagent_try_entry_ = 0;
     uint32 last_reagent_try_ms_    = 0;
     // idle:buy_bag retry cooldown. Many starter-zone vendors don't stock
@@ -4578,6 +4742,13 @@ private:
     uint32 last_quest_diag_ms_ = 0;
     uint32 last_accept_stall_diag_ms_ = 0;
     uint32 last_moving_ms_     = 0;     // for idle:ambient_sit sustained-idle gate
+    uint32 last_long_walk_mount_ms_ = 0;   // MountLongWalks: last mount for a long walk (0 = never)
+    uint32 grind_spot_salt_ = 0;           // GrindMoveOn: the spot pick's salt (bumped to move on)
+    uint32 grind_spot_idle_since_ms_ = 0;  // GrindMoveOn: at the spot with nothing to fight since (0 = not)
+    uint32 live_settle_rolled_for_ms_ = 0;   // Playerbot.World.LiveIdle: one sit roll per standstill
+    uint32 live_still_since_ms_ = 0;         // Playerbot.World.LiveIdle: idle:live_sit's own standstill clock
+    LiveCraft live_craft_;                   // Playerbot.World.LiveIdle: idle:live_craft's batch
+    uint32 live_fish_due_ms_ = 0;            // Playerbot.World.LiveIdle: idle:live_fish_walk's clock
     // Throttle for the `[wander_reason]` diagnostic — 1 line per bot
     // per 60s. Wander fires ~1000+/min fleet-wide.
     uint32 last_wander_diag_ms_ = 0;
@@ -5004,6 +5175,9 @@ public:
     uint64 reloc_bridge_goal_key() const { return reloc_bridge_goal_; }
     bool   reloc_bridge_has()      const { return reloc_bridge_has_; }
     uint32 reloc_bridge_at_ms()    const { return reloc_bridge_at_ms_; }
+    // [bridge_probe] log pacing (snapshot builder only): one line per bot per minute, with the probes run since the last line.
+    uint32 bridge_probe_log_ms = 0;
+    uint32 bridge_probes_unlogged = 0;
     void   set_reloc_bridge_decision(uint64 goal_key, bool has, uint32 now_ms)
     { reloc_bridge_goal_ = goal_key; reloc_bridge_has_ = has; reloc_bridge_at_ms_ = now_ms; reloc_bridge_legs_.clear(); }
 
@@ -5082,6 +5256,35 @@ public:
     std::vector<PlanLeg> const& reloc_bridge_legs() const { return reloc_bridge_legs_; }
     void set_reloc_bridge_legs(std::vector<PlanLeg> legs)
     { reloc_bridge_legs_ = std::move(legs); }
+    // The last few bridge decisions by goal (snapshot builder only, like the current one above). One build can ask for two
+    // goals (the hub relocation and the stuck objective), and a bot can swing between two hubs: with one slot each ask
+    // evicted the other and re-ran the A* probe, up to 800 probes a minute for one bot (stress3fix 12-09). A remembered
+    // decision is made current again without a probe; a "no route" one only until it is kNegativeRetryMs old.
+    struct BridgeDecision { uint64 key = 0; bool has = false; uint32 at_ms = 0; std::vector<PlanLeg> legs; };
+    static constexpr size_t kBridgeCacheSize = 4;
+    // Makes the remembered decision for `goal_key` current; false when there is none.
+    bool restore_bridge_decision(uint64 goal_key)
+    {
+        for (BridgeDecision const& d : bridge_cache_)
+            if (d.key == goal_key && d.at_ms != 0)
+            {
+                reloc_bridge_goal_ = d.key; reloc_bridge_has_ = d.has; reloc_bridge_at_ms_ = d.at_ms; reloc_bridge_legs_ = d.legs;
+                return true;
+            }
+        return false;
+    }
+    // Remembers the current decision (after a probe), in the slot of the same goal or the oldest one.
+    void remember_bridge_decision()
+    {
+        BridgeDecision* slot = &bridge_cache_[0];
+        for (BridgeDecision& d : bridge_cache_)
+        {
+            if (d.key == reloc_bridge_goal_) { slot = &d; break; }
+            if (d.at_ms < slot->at_ms) slot = &d;
+        }
+        slot->key = reloc_bridge_goal_; slot->has = reloc_bridge_has_; slot->at_ms = reloc_bridge_at_ms_ ? reloc_bridge_at_ms_ : 1u;
+        slot->legs = reloc_bridge_legs_;
+    }
 
     // Zero-yield combat watchdog accessors (see victim_watch_* fields).
     ObjectGuid victim_watch_guid() const     { return victim_watch_guid_; }
@@ -5601,6 +5804,7 @@ private:
     bool               reloc_bridge_has_  = false;
     uint32             reloc_bridge_at_ms_ = 0;   // probe time, for negative-verdict expiry
     std::vector<PlanLeg> reloc_bridge_legs_{};   // world-thread only (see accessor)
+    std::array<BridgeDecision, kBridgeCacheSize> bridge_cache_{};   // world-thread only (restore_bridge_decision)
     // CombatLoop FIX C scan-MISS POI-fallback hysteresis (world-thread only).
     PoiSpawnSticky     poi_spawn_sticky_{};
     // Zero-yield combat watchdog (combat:disengage_no_progress): tracks the
@@ -6006,6 +6210,31 @@ public:
     {
         return rest_stood_ms_ != 0 && now_ms >= rest_stood_ms_ ? now_ms - rest_stood_ms_ : ~0u;
     }
+    // The rest leash (Classic::LedRestKeepsSeat): since the follow anchor first moved during the bot's current rest (0: it has not, or the
+    // bot is not resting). Noted by the follow every tick; a rest that ends clears it.
+    uint32 rest_walk_off_ms(bool resting, bool anchor_moving, uint32 now_ms)
+    {
+        if (!resting)
+        {
+            rest_walk_off_ms_ = 0;
+            rest_follow_dropped_ = false;
+            return 0;
+        }
+        if (rest_walk_off_ms_ == 0 && anchor_moving)
+            rest_walk_off_ms_ = now_ms ? now_ms : 1u;
+        if (rest_walk_off_ms_ == 0 || now_ms < rest_walk_off_ms_)
+            return 0;
+        return now_ms - rest_walk_off_ms_ ? now_ms - rest_walk_off_ms_ : 1u;
+    }
+    // Once per rest: true the first time it is asked. The FOLLOW generator a bot sat down with survives StopMoving and re-splines the bot
+    // toward the anchor once he leaves its range, which stands it up whatever the rules decide; the leash drops it once (Clear + MoveIdle).
+    bool take_rest_follow_drop()
+    {
+        if (rest_follow_dropped_)
+            return false;
+        rest_follow_dropped_ = true;
+        return true;
+    }
     // Since the bot was last seen eating / drinking (~0u: never). The "drinking" line is said once per rest (Classic::SayDrinkingIfDue).
     uint32 since_resting_ms(uint32 now_ms) const
     {
@@ -6023,15 +6252,20 @@ public:
         anchor_seen_ms_ = now_ms;
         return anchor_move_ms_ != 0 && now_ms - anchor_move_ms_ < 1000u;
     }
-    bool quest_recently_shared(uint32 q) const
+    bool quest_recently_shared(uint32 q, uint32 now_ms) const
     {
-        for (uint32 e : shared_ring_) if (e == q) return true;
-        return false;
+        auto const it = shared_at_ms_.find(q);
+        return it != shared_at_ms_.end() && now_ms - it->second < kShareAgainMs;
     }
-    void note_shared_quest(uint32 q)
+    // The bot shared a quest less than kSharePaceMs ago: no other share this tick.
+    bool quest_share_paced(uint32 now_ms) const { return last_share_ms_ != 0 && now_ms - last_share_ms_ < kSharePaceMs; }
+    void note_shared_quest(uint32 q, uint32 now_ms)
     {
-        shared_ring_[shared_ring_head_] = q;
-        shared_ring_head_ = (shared_ring_head_ + 1) % kSharedRingCap;
+        if (shared_at_ms_.size() >= 64)
+            for (auto it = shared_at_ms_.begin(); it != shared_at_ms_.end();)
+                it = now_ms - it->second >= kShareAgainMs ? shared_at_ms_.erase(it) : std::next(it);
+        shared_at_ms_[q] = now_ms;
+        last_share_ms_ = now_ms ? now_ms : 1u;
     }
 private:
     // Rule-fire history ring buffer for /history whisper diagnostic. Holds
@@ -6059,6 +6293,8 @@ private:
     uint32         instance_full_ms_ = 0;
     uint32         death_log_ms_ = 0;
     bool           wipe_logged_ = false;
+    bool           encounter_held_ = false;
+    uint32         encounter_end_dead_ms_ = 0;
     uint32         owner_wait_since_ms_ = 0;
     float          portal_run_last_dist_ = -1.0f;
     uint32         portal_run_since_ms_ = 0;

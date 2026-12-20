@@ -16,6 +16,7 @@
 // Behavior identical to the legacy inline block at State_Idle.cpp ≈4690.
 // See ITEM_VENDOR_SYSTEM_PLAN.md §"Level 0" / Phase 2 for the rationale.
 
+#include "Bot/WorldMountPace.h"
 #include "Bot/IdleRule.h"
 #include "Group/GroupSnapshot.h"
 #include "Bot/BotAI.h"
@@ -33,6 +34,8 @@
 
 #include "World/WorldMetadata.h"
 #include "Bot/TownErrandConfig.h"
+#include "Bot/TravelForm.h"
+#include "Util/ConfigReader.h"
 #include "Bot/World/ZonePicker.h"
 #include "Services.h"
 #include "Travel/RepairVendorIndex.h"
@@ -56,7 +59,49 @@ bool ChunkedWalkToward(BotSnapshotView const& s, BotAI& ai, BotIntentEmitter& em
     // Arrival is judged against the REAL goal (before any blackspot deflection).
     {
         const float adx = tx - bx, ady = ty - by;
-        if (adx*adx + ady*ady <= 9.0f * 9.0f) { ai.walk_stall_reset(); return false; }
+        if (adx*adx + ady*ady <= 9.0f * 9.0f)
+        {
+            ai.walk_stall_reset();
+            // Playerbot.World.MountLongWalks: a world bot that rode here gets down where it arrives (a mounted bot is outside the
+            // idle watch, and would stand mounted for good).
+            if (Services::Config().world_mount_long_walks() && s.is_free_world_bot() && !s.in_combat())
+            {
+                if (s.is_mounted())
+                    emit.dismount();
+                else if (uint32 const form = ::Playerbot::V2::TravelForm::Active(s))
+                    emit.cancel_aura(form);
+            }
+            return false;
+        }
+        // Playerbot.World.MountLongWalks: live players mount for any walk of some length (14 sniffs: 45-67% of 40+ players in the
+        // open world are mounted at first sight). A free world bot mounts (or, before its mount, takes Ghost Wolf / Travel Form) for
+        // a walk of over 100 y; tried once per zone a while, so a no-mount place just walks. Not inside a capital and not more than
+        // once in kLongWalkMountGapMs: live capitals see about 5 mount summons an hour in a crowd of ~300 (Orgrimmar capture, 12-12),
+        // where ours summoned ~16 an hour each on every cross-town errand; players who ride in a capital rode in.
+        if (Services::Config().world_mount_long_walks() && adx*adx + ady*ady > 100.0f * 100.0f && s.is_free_world_bot()
+            && ::Playerbot::V2::WorldMountPace::Ok(s, ai, now_ms)
+            && !s.is_mounted() && !::Playerbot::V2::TravelForm::Active(s) && !s.in_combat() && !s.is_casting() && !s.is_swimming()
+            && !s.is_in_instance() && !s.in_battleground() && !s.on_transport())
+        {
+            uint32 const ride = s.best_mount_spell() ? s.best_mount_spell() : ::Playerbot::V2::TravelForm::Known(s);
+            uint64 const key = (uint64(0xFCu) << 48) | (uint64(s.raw().position.map_id) << 32) | uint64(s.raw().area.zone_id);
+            // The per-zone retry (5 min) keeps a no-mount place from a summon every walk; with a shorter open-world pace
+            // (Playerbot.World.OpenRideGapSec) the pace itself is the retry.
+            bool const zone_retry = Services::Config().world_open_ride_gap_ms() >= ::Playerbot::V2::WorldMountPace::kGapMs;
+            if (ride && (!zone_retry || !ai.action_recently_tried(BotAI::ActionKind::BgPort, key, now_ms)))
+            {
+                ai.note_action_retry(BotAI::ActionKind::BgPort, key, now_ms);
+                ::Playerbot::V2::WorldMountPace::Note(s, ai, now_ms, ::Playerbot::V2::WorldMountPace::LongWalk);
+                if (s.best_mount_spell())
+                    emit.emit(MountIntent{ride});   // stops the bot first: a mount cast is refused while moving
+                else
+                {
+                    emit.stop_movement();
+                    emit.cast(ride);
+                }
+                return true;
+            }
+        }
     }
     // Death-blackspot avoidance (owner idea 2026-06-22): if a known death zone lies
     // across the straight path to the goal, steer toward a waypoint that skirts its

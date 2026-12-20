@@ -4,6 +4,7 @@
 #include "Fleet/BotPool.h"   // Pool::IsScenarioBot - a test character trades with nobody
 #include "BotSnapshotView.h"
 #include "TradeRule.h"
+#include "Api/RemoteInventoryRules.h"
 #include "BotTrade.h"
 #include "BotTradeShop.h"   // TradeShop::TakeGiftGear - traded upgrades to wear
 #include "Player.h"         // EQUIPMENT_SLOT_* for wear_gift_gear
@@ -493,6 +494,11 @@ void BotAI::tick(BotSnapshotView snapshot,
         note_chase_unreachable(lost, snapshot.published_at_ms()))
         TC_LOG_INFO("playerbot.v2", "[chase_nopath] {} has no path to {} (two in a row): another target for {} s", snapshot.name(),
                     lost.ToString(), kChaseUnreachableMs / 1000);
+    if (ObjectGuid const far = snapshot.raw().combat.chase_detour_target; !far.IsEmpty() &&
+        note_chase_unreachable(far, snapshot.published_at_ms()))
+        TC_LOG_INFO("playerbot.v2", "[chase_detour] {} reaches {} only the long way ({:.0f} y walking, {:.0f} y straight): another target for {} s",
+                    snapshot.name(), far.ToString(), snapshot.raw().combat.chase_detour_walk, snapshot.raw().combat.chase_detour_straight,
+                    kChaseUnreachableMs / 1000);
 
     update_group_fight(snapshot, group);
 
@@ -786,13 +792,17 @@ void BotAI::update_dungeon_autopilot_hold(BotSnapshotView s, GroupSnapshotView g
     // the owner's target and defends the group (State_InGroup assist chain, the tank included); only an order (attack / pull /
     // resume / aggressive, release_owner_lead) hands the pulls back to the autopilot.
 
-    // Playerbot.Behavior.DungeonFlow / DungeonAutopilot: a human leads this 5-man, so the bots follow him and the autopilot
+    // Playerbot.Behavior.DungeonFlow / DungeonAutopilot: a human leads this 5-man or raid, so the bots follow him and the autopilot
     // stands down (dungeon_autopilot_suspended). Every owner order (release_owner_lead) opens a release
     // window; a human who is dead, offline, on another map or beyond 80 y for 30 s hands the run back to the autopilot.
+    // Raids too (dev bot raid, Barrow Deeps 2026-12-10): with the raid excluded here the bots of a human-led raid group ran the
+    // raid autopilot, which on a raid with no boss route (script_bosses=0, wp=0/0) only waited, so after the first boss they
+    // stayed 375 y behind while the leader walked on. Players expect their hired raid to follow them as their 5-man does;
+    // "lead on" still hands the raid to the tank, and a companion party (not a raid group) in a raid map keeps its own hold.
     {
         bool lead_hold = false;
         if (Services::Config().behavior_dungeon_flow() && Services::Config().behavior_dungeon_autopilot() &&
-            s.is_in_dungeon() && !s.is_in_raid() && !s.in_battleground() && g.exists() && !g.leader_is_bot())
+            s.is_in_dungeon() && (!s.is_in_raid() || s.in_raid_group()) && !s.in_battleground() && g.exists() && !g.leader_is_bot())
         {
             float bx = 0.f, by = 0.f, bz = 0.f;
             s.position(bx, by, bz);
@@ -861,7 +871,7 @@ void BotAI::update_group_fight(BotSnapshotView s, GroupSnapshotView g)
         for (auto const& m : *members)
         {
             if (!m.online || !m.is_alive || !m.in_combat || m.map_id != s.map_id() || m.guid == s.guid() || m.guid == leader->guid) continue;
-            if (std::hypot(m.x - leader->x, m.y - leader->y) <= GroupFight::kGroupFightYd) { in.member_fighting_near_leader = true; break; }
+            if (m.sent_to_pull || std::hypot(m.x - leader->x, m.y - leader->y) <= GroupFight::kGroupFightYd) { in.member_fighting_near_leader = true; break; }
         }
         // Is there anything near the leader to fight? (GroupFight::kLeaderFlagOnlyMs)
         if (in.leader_in_combat)
@@ -1207,6 +1217,15 @@ void BotAI::dispatch_layers(BotSnapshotView s, GroupSnapshotView g,
     {
         // A scenario test character (the scorecard raids in Tier 3 test gear) never buys, sells or takes a gift: cancelled at once.
         em.trade_decline();
+    }
+    else if (s.has_trade_request() && !s.trade_partner_is_real() &&
+             V2::RemoteInventory::TransferExpected(s.bot_id(), s.raw().social_events.trade_partner_guid.GetCounter(),
+                                                   s.published_at_ms()))
+    {
+        // ForeverBots Remote: its owner handed an item from one of his bots to another from the panel (INV_ACT give,
+        // Session/AddonRemote.cpp). Only that pair, for one window: the giver fills its side (TradeShop::StoreGift) and accepts,
+        // the taker takes it as a gift. Every other trade between two bots is still cancelled below.
+        em.trade_accept_owner(s.raw().social_events.trade_partner_guid, true);
     }
     else if (s.has_trade_request() &&
         AcceptsTradeFrom(Services::Config().behavior_accept_owner_trade(), s.trade_partner_is_real(),

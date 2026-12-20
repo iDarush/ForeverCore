@@ -256,6 +256,22 @@ std::optional<CraftQuote> Quote(Player* bot, std::uint32_t item, std::uint32_t c
     return CraftQuote{ plan.items, pc::DeliveryFor(t->HasFlag(ITEM_FLAG_CONJURED), false) == pc::Delivery::Trade };
 }
 
+std::vector<pc::Option> KnownOptions(Player const* bot)
+{
+    return bot ? Options(bot) : std::vector<pc::Option>{};
+}
+
+std::uint32_t CastsNow(Player const* bot, std::uint32_t spell)
+{
+    SpellInfo const* si = sSpellMgr->GetSpellInfo(spell, DIFFICULTY_NONE);
+    return bot && si ? CastsPossible(bot, si) : 0u;
+}
+
+std::uint32_t MaxItems()
+{
+    return pc::MaxOrderItems;
+}
+
 bool Order(Player* requester, Player* bot, std::string const& text)
 {
     pc::Request const req = pc::ParseRequest(text, pc::MaxOrderItems);
@@ -542,6 +558,11 @@ void Tick(std::uint32_t now_ms)
 std::uint32_t Pending()
 {
     return std::uint32_t(g_jobs.size());
+}
+
+std::uint32_t PendingFor(std::uint64_t bot_low)
+{
+    return std::uint32_t(std::count_if(g_jobs.begin(), g_jobs.end(), [bot_low](Job const& j) { return j.bot == bot_low; }));
 }
 
 } // namespace Playerbot::V2::PlayerCraftOrders

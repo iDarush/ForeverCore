@@ -22,10 +22,13 @@
 #include "SharedDefines.h"
 #include "Bot/ThreatDiscipline.h"   // ThreatOpeningLead (passive, tank first)
 #include "Bot/ClassicUpkeep.h"      // IsEating / IsDrinking (stand to defend)
+#include "Bot/RecoverRules.h"       // Classic::LedRestKeepsSeat (the rest leash)
 #include "Log.h"
 #include "GameTime.h"
 #include <cmath>
 #include <limits>
+#include <mutex>
+#include <unordered_map>
 
 namespace Playerbot::States {
 
@@ -257,10 +260,10 @@ void DispatchInGroup(BotAI& ai,
     }
 
     // Auto-share newly accepted quests with the party. Each shared quest
-    // is recorded in BotAI's shared_ring_ (16-slot circular buffer). Walk
-    // the log in order; share the first incomplete quest not already in
-    // the ring. Old single-id tracking would alternate sharing two quests
-    // forever — the ring fixes that. Skip repeatable/dungeon/raid quests
+    // keeps the time it was shared in BotAI (quest_recently_shared: not
+    // again for 30 min) and a bot shares one quest every 3 s at most. Walk
+    // the log in order; share the first incomplete quest not shared lately.
+    // Skip repeatable/dungeon/raid quests
     // (already universal or party-context-specific).
     // Suppress entirely when the bot is in a BG raid OR a dungeon
     // instance: prep-phase quest-share spam clutters the popup queue for
@@ -271,21 +274,25 @@ void DispatchInGroup(BotAI& ai,
     //
     // A companion (grouped with its owner) shares like a party member does (Playerbot.Behavior.QuestShare): only
     // quests its owner does not have and could take (CompanionQuest::BuildState, on the snapshot), one pass per
-    // 90 s, at most once per quest through the ring.
+    // 90 s, each quest at most once per 30 min (BotAI::quest_recently_shared).
     if (group.exists() && snapshot.is_alive() &&
         !snapshot.in_battleground() &&
         !snapshot.is_in_dungeon() &&
         Services::Config().behavior_quest_share())
     {
         auto const now_share_ms = snapshot.published_at_ms();
-        if (snapshot.is_companion_with_owner())
+        if (ai.quest_share_paced(now_share_ms))
+        {
+            // shared one a moment ago: the next waits (a player shares one quest at a time too)
+        }
+        else if (snapshot.is_companion_with_owner())
         {
             if (!ai.action_recently_tried(BotAI::ActionKind::CompanionQuestShare, 0, now_share_ms))
                 for (uint32 const qid : snapshot.raw().companion_quest.share)
                 {
-                    if (ai.quest_recently_shared(qid)) continue;
+                    if (ai.quest_recently_shared(qid, now_share_ms)) continue;
                     emit.share_quest(qid);
-                    ai.note_shared_quest(qid);
+                    ai.note_shared_quest(qid, now_share_ms);
                     ai.note_action_retry(BotAI::ActionKind::CompanionQuestShare, 0, now_share_ms);
                     ai.set_last_rule_fired("ingroup:share_quest");
                     TC_LOG_INFO("playerbot.v2", "[quest] {} share {} {}", snapshot.name(), qid, CompanionQuest::QuestLabel(qid));
@@ -306,10 +313,11 @@ void DispatchInGroup(BotAI& ai,
                 if (q.state == 1) continue;
                 if (q.flags & (0x01 | 0x08 | 0x10)) continue;
                 if (lowest_real != 0 && lowest_real > uint32(q.level) + 4u) continue;
-                if (ai.quest_recently_shared(q.quest_id)) continue;
+                if (ai.quest_recently_shared(q.quest_id, now_share_ms)) continue;
                 emit.share_quest(q.quest_id);
-                ai.note_shared_quest(q.quest_id);
+                ai.note_shared_quest(q.quest_id, now_share_ms);
                 ai.set_last_rule_fired("ingroup:share_quest");
+                TC_LOG_INFO("playerbot.v2", "[quest] {} share {} {}", snapshot.name(), q.quest_id, CompanionQuest::QuestLabel(q.quest_id));
                 break;
             }
         }
@@ -806,7 +814,7 @@ void DispatchInGroup(BotAI& ai,
     for (auto const& m : *members)
     {
         if (!m.online || !m.is_alive || !m.in_combat || m.map_id != snapshot.map_id() || m.guid == snapshot.raw().guid) continue;
-        if (std::hypot(m.x - leader_member->x, m.y - leader_member->y) <= GroupControl::kFightJoinYd) { group_fighting = true; break; }
+        if (m.sent_to_pull || std::hypot(m.x - leader_member->x, m.y - leader_member->y) <= GroupControl::kFightJoinYd) { group_fighting = true; break; }
     }
     const bool owner_passive = GroupControl::PassiveHolds(owner_passive_stance, !leader_member->is_bot, leader_member->is_alive,
                                                           leader_member->in_combat, group_fighting);
@@ -848,7 +856,7 @@ void DispatchInGroup(BotAI& ai,
             bool const on_pet = m.pet_alive && m.pet_guid == u->victim;
             if (!on_member && !on_pet) continue;
             float const vx = on_member ? m.x : m.pet_x, vy = on_member ? m.y : m.pet_y;
-            member_to_leader = std::hypot(vx - leader_member->x, vy - leader_member->y);
+            member_to_leader = (on_member && m.sent_to_pull) ? 0.f : std::hypot(vx - leader_member->x, vy - leader_member->y);
             mob_to_member = std::hypot(u->x - vx, u->y - vy);
             break;
         }
@@ -871,6 +879,7 @@ void DispatchInGroup(BotAI& ai,
     }
     const bool engage_allowed =
         owner_passive || ai.owner_stance() == BotAI::OwnerStance::Aggressive || !staying;
+    bool aggressive_opened = false;   // the Aggressive stance opened on a mob on this tick (see fight_owns_movement)
     // Not in a battleground: BgDispatch (State_Idle) and the in-combat BG layer own movement and targets there. This chain trusts
     // creature victims at any range, so a teammate's fight with a mob pulled a bot off its ordered march (AV tower runs).
     // In the group's fight the target is GroupFightPick's (State_InCombat): this chain's Passive, leash and tank-first gates are its
@@ -1123,6 +1132,7 @@ void DispatchInGroup(BotAI& ai,
             for (auto const& u : snapshot.raw().combat.nearby_enemies)
             {
                 if (u.hp <= 0 || !u.in_los || u.no_xp_kill || u.is_pacified || u.untargetable) continue;
+                if (ai.start_attack_recently_refused(u.guid.GetCounter(), snapshot.published_at_ms())) continue;   // try the next one
                 const float ox = u.x - leader_member->x, oy = u.y - leader_member->y;
                 const float d2 = ox * ox + oy * oy;
                 if (d2 <= kR2 && d2 < best_dsq) { best_dsq = d2; assist_target = u.guid; }
@@ -1134,7 +1144,7 @@ void DispatchInGroup(BotAI& ai,
         if (!assist_target.IsEmpty() && assist_target != snapshot.victim() &&
             (aggressive_pick || !ThreatHoldActive(ai, snapshot, assist_target, &group)))
         {
-            emit.start_attack(assist_target);
+            aggressive_opened = emit.start_attack(assist_target) && aggressive_pick;
             ai.set_last_rule_fired("ingroup:assist");
             // Why a bot opened on its own (playtest, Deadmines 2026-10-15: "they run in as if not passive"): the stance, the order window
             // and the mob's state at the moment of the opener, once a second per bot at most.
@@ -1305,8 +1315,13 @@ void DispatchInGroup(BotAI& ai,
                 slot_index = index; slot_count = count; slot_type = ftype;
                 // The slot in world coordinates from the owner's LIVE position and facing (angle: 0 = ahead of
                 // him, pi/2 = his left, the follow generator's convention).
-                slot_x = leader_member->x + formation_offset.distance * std::cos(leader_member->o + formation_offset.angle_radians);
-                slot_y = leader_member->y + formation_offset.distance * std::sin(leader_member->o + formation_offset.angle_radians);
+                // A slot in the water beside the standing owner was moved to a dry point by the slot walk (API::formation_slot_walk):
+                // that point is the slot while the owner stays put, so the bot holds there.
+                float slot_angle = formation_offset.angle_radians, slot_distance = formation_offset.distance;
+                ai.dry_slot_for(formation_offset.angle_radians, formation_offset.distance, leader_member->x, leader_member->y,
+                                leader_member->o, formation_now_ms, slot_angle, slot_distance);
+                slot_x = leader_member->x + slot_distance * std::cos(leader_member->o + slot_angle);
+                slot_y = leader_member->y + slot_distance * std::sin(leader_member->o + slot_angle);
             }
         }
     }
@@ -1390,7 +1405,7 @@ void DispatchInGroup(BotAI& ai,
                 bool const on_pet = m.pet_alive && m.pet_guid == fv->victim;
                 if (!on_member && !on_pet) continue;
                 float const vx = on_member ? m.x : m.pet_x, vy = on_member ? m.y : m.pet_y;
-                member_to_leader = DistanceXY(vx, vy, leader_member->x, leader_member->y);
+                member_to_leader = (on_member && m.sent_to_pull) ? 0.f : DistanceXY(vx, vy, leader_member->x, leader_member->y);
                 mob_to_member = DistanceXY(fv->x, fv->y, vx, vy);
                 break;
             }
@@ -1401,11 +1416,102 @@ void DispatchInGroup(BotAI& ai,
     // follow, formation and follow distance are out-of-combat behaviour (rule 6). Not for a bot far off, which still rejoins.
     if (ai.group_fight() && dist < kDetourMaxRange)
         fight_owns_movement = true;
+    // A mob on a bot that is not fighting it back (a healer, a damage bot held off by the tank-first wait or a Passive stance, a caster
+    // whose target is another mob): the follow above did not stand down, so the bot kept walking after its leader with the mob behind it,
+    // and the tank, standing by the leader, never got near enough to pick it up (Discord 2026-12-06, _barselon_: "a bot that pulls a mob
+    // by accident runs away from it, so the tank can't pick it up"). As a player does, it runs the mob to the tank: to 3 y of it, then it
+    // stays there while the mob is on it, and the tank's defend-member engage takes it off. A raid keeps its own layer (raid escape, the
+    // formation), a battleground its own, a dungeon the autopilot runs its own (LooseMobEscape / RangedMeleedDefense, State_InCombat); no
+    // tank in reach: the follow stands down and the bot fights where it is.
+    if (!fight_owns_movement && !dungeon_run_owns_movement && snapshot.in_combat() && snapshot.is_alive() && !snapshot.in_battleground() && !snapshot.raid_rules() &&
+        ai.effective_role(snapshot) != Role::Tank && dist < kDetourMaxRange)
+    {
+        NearbyUnit const* loose = nullptr;
+        float loose_d2 = 10.0f * 10.0f;
+        for (NearbyUnit const& u : snapshot.attackers())
+        {
+            if (u.hp <= 0 || u.is_player || u.victim != snapshot.raw().guid || u.is_cc_locked) continue;
+            // A melee bot fighting that mob back is where it should be: it does not run its own target away (an Aggressive companion that
+            // reached the mob it opened on was walked back to the tank as soon as the mob turned on it). A caster or healer still runs.
+            if (u.guid == snapshot.victim() && IsMeleeClass(snapshot.cls(), snapshot.spec())) continue;
+            float const ux = u.x - bx, uy = u.y - by, uz = u.z - bz;
+            float const d2 = ux * ux + uy * uy + uz * uz;
+            if (d2 <= loose_d2) { loose = &u; loose_d2 = d2; }
+        }
+        if (loose)
+        {
+            fight_owns_movement = true;   // never dragged off behind the leader
+            GroupMemberSummary const* tk = group.tank();
+            if (tk && tk->online && tk->is_alive && tk->guid != snapshot.raw().guid && tk->map_id == snapshot.map_id() && !snapshot.is_rooted())
+            {
+                float const tdx = tk->x - bx, tdy = tk->y - by, tdz = tk->z - bz;
+                float const tdist = std::sqrt(tdx * tdx + tdy * tdy + tdz * tdz);
+                uint32 const now = snapshot.published_at_ms();
+                static std::mutex s_toTankMu;
+                static std::unordered_map<uint64, uint32> s_toTankMs;
+                bool due = false;
+                {
+                    std::lock_guard<std::mutex> lock(s_toTankMu);
+                    if (s_toTankMs.size() > 4096) s_toTankMs.clear();
+                    uint32& last = s_toTankMs[snapshot.raw().guid.GetCounter()];
+                    if (!last || now - last >= 1000u) { last = now; due = true; }
+                }
+                if (tdist > 5.0f && tdist <= 40.0f && due)
+                {
+                    float const step = tdist - 3.0f;
+                    float const sx = bx + tdx / tdist * step, sy = by + tdy / tdist * step, sz = bz + tdz / tdist * step;
+                    // Not into an idle pack's reach on the way (the ranged run to the tank pulled the next pack, Deadmines 2026-10-10).
+                    if (!(snapshot.is_in_instance() && RaidPointInUnpulledReach(snapshot, sx, sy, sz)) && emit.move_to(sx, sy, sz, /*run*/ true))
+                    {
+                        ai.set_last_rule_fired("ingroup:loose_mob_to_tank");
+                        TC_LOG_INFO("playerbot.v2", "[loose_to_tank] {} runs entry {} ({}) that is on it to the tank {}, {:.0f} y away (mob {:.0f} y, victim {})",
+                                    snapshot.name(), loose->entry, loose->guid.GetCounter(), tk->name, tdist, std::sqrt(loose_d2),
+                                    snapshot.victim().IsEmpty() ? 0u : unsigned(snapshot.victim().GetCounter()));
+                    }
+                }
+            }
+        }
+    }
+    // Aggressive stance: the mob this bot opened on is nobody's fight yet (no victim, and the leader is not on it), so none of the tests above
+    // hold, and the follow would take over on every tick: the bot would pick a mob and walk on behind its leader. The chase has the movement
+    // until the leash break above drops the mob.
+    if (!fight_owns_movement && dist < kDetourMaxRange && ai.owner_stance() == BotAI::OwnerStance::Aggressive && !group.leader_is_bot() &&
+        !snapshot.is_in_raid())
+    {
+        NearbyUnit const* av = snapshot.victim().IsEmpty() ? nullptr : snapshot.victim_info();
+        fight_owns_movement = aggressive_opened ||
+            (av && av->hp > 0 && DistanceXY(av->x, av->y, leader_member->x, leader_member->y) <= Services::Config().behavior_aggressive_radius_yd() + 10.0f);
+    }
     // The one answer to "does another layer own this bot's movement right now": the follow, the slot move and the recall all stand
     // down for it (a rooted bot cannot follow either).
+    // The rest leash: a player's bot sitting with food or a drink keeps its seat for a while after he walks on (Classic::LedRestKeepsSeat).
+    // Only for a player's bots out of a fight ("lead on" in a raid keeps the pull gate's pace, as LedRest in OocConsumableRules.cpp).
+    bool rest_leash_holds = false;
+    {
+        uint32 const leash_now = snapshot.published_at_ms();
+        bool const resting = snapshot.is_alive() && !snapshot.in_combat() &&
+                             (Classic::IsEating(snapshot) || Classic::IsDrinking(snapshot)) &&
+                             snapshot.in_group() && snapshot.is_led_by_player() && (!ai.tank_leads_here(snapshot) || !snapshot.is_in_raid());
+        uint32 const walk_off = ai.rest_walk_off_ms(resting, ai.since_anchor_moved_ms(leash_now) < 1000u, leash_now);
+        if (resting)
+        {
+            Classic::LedRestLeashInputs li;
+            li.resting = true;
+            li.anchor_dist_yd = dist;
+            li.since_walk_off_ms = walk_off;
+            li.mana_pct = snapshot.max_power(POWER_MANA) > 0 ? int(snapshot.power_pct(POWER_MANA)) : -1;
+            li.hp_pct = int(snapshot.hp_pct());
+            rest_leash_holds = Classic::LedRestKeepsSeat(li);
+            // The follow generator the bot sat down with would walk it off on its own; drop it once, while the bot is still.
+            if (rest_leash_holds && !snapshot.is_moving() && ai.take_rest_follow_drop())
+                emit.stop_movement(/*clear_generators*/ true);
+            if (rest_leash_holds && walk_off != 0)
+                ai.set_last_rule_fired("ingroup:rest_leash");
+        }
+    }
     bool const movement_owned_elsewhere =
         in_active_bg || dungeon_run_owns_movement || detour_leased || holding_position || order_owns_movement || raid_formation_owns ||
-        fight_owns_movement || snapshot.is_rooted();
+        fight_owns_movement || snapshot.is_rooted() || rest_leash_holds;
     bool const refollow = ai.take_formation_refollow();
     // Owner formation: the bot's goal is its SLOT, recomputed every tick from the owner's live position and facing,
     // not "within the recall slack of the owner" (a slot ring wider than the slack, or any spot inside the ring,
@@ -1466,7 +1572,7 @@ void DispatchInGroup(BotAI& ai,
                     if (dest_moved && formation_now_ms - ft.last_issue_ms >= kMinReissueMs)
                     {
                         if (!ft.dest_valid) ft.last_progress_ms = formation_now_ms;
-                        emit.move_to(slot_x, slot_y, leader_member->z, /*run*/ true);
+                        emit.formation_slot(anchor->guid, formation_offset.distance, formation_offset.angle_radians);
                         ft.dest_valid = true;
                         ft.dest_x = slot_x; ft.dest_y = slot_y;
                         ft.last_issue_ms = formation_now_ms;
@@ -1513,6 +1619,22 @@ void DispatchInGroup(BotAI& ai,
         ai.formation_track().dest_valid = false;
 
     const float recall_now = anchor_on_the_move ? std::min(kRecallSlack, std::max(kFollowDistance + 1.5f, 5.0f)) : kRecallSlack;
+    // A follower in the water near its leader, inside the recall slack: the follow is asked again (every 2 s at most), so a slot that
+    // turned into water as the leader turned on a dock (row 651) moves to a dry one (API::follow -> DryFollowAngle). With the leader
+    // swimming too, or the slot dry, the follow already running is kept as it is (no new path).
+    if (!formation_slot_active && !movement_owned_elsewhere && dist <= recall_now && dist < 25.0f &&
+        snapshot.raw().movement.is_swimming && !snapshot.raw().movement.is_in_taxi)
+    {
+        thread_local std::unordered_map<uint64, uint32> s_dry_refollow_ms;
+        uint32 const now_dry = snapshot.published_at_ms();
+        uint32& last_dry = s_dry_refollow_ms[snapshot.raw().guid.GetCounter()];
+        if (!last_dry || now_dry - last_dry >= 2000u)
+        {
+            last_dry = now_dry;
+            emit.follow(anchor->guid, formation_offset.distance, formation_offset.angle_radians);
+            ai.set_last_rule_fired("ingroup:follow_dry_slot");
+        }
+    }
     if (!formation_slot_active && !movement_owned_elsewhere &&
         (dist > recall_now || (refollow && dist > 1.5f)))
     {

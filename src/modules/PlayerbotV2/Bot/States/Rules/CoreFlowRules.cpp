@@ -12,6 +12,7 @@
 // All these register at priority >= 700 so they fire from the high-priority
 // top-of-tick dispatch in `State_Idle::DispatchIdle`.
 
+#include "Bot/WorldMountPace.h"
 #include "Bot/IdleRule.h"
 #include "Bot/InstanceFullHold.h"
 #include "Bot/InvitePolicy.h"
@@ -38,7 +39,9 @@
 #include "AreaTriggerDataStore.h"
 #include "AreaTriggerTemplate.h"
 #include "Log.h"
+#include <atomic>
 #include <cmath>
+#include "StringFormat.h"
 #include <limits>
 #include <vector>
 
@@ -762,7 +765,8 @@ bool RejoinTravelFar(BotSnapshotView const& s, BotAI& ai, BotIntentEmitter& emit
 
     // Long walk ahead and outdoors: ride. The next walking target is the
     // current leg's end (walk) or its start (flight master, dock, portal).
-    if (!s.is_mounted() && !s.is_indoors() && (rr.mount_ms == 0 || now_ms - rr.mount_ms >= 30000u))
+    if (!s.is_mounted() && !s.is_indoors() && (rr.mount_ms == 0 || now_ms - rr.mount_ms >= 30000u)
+        && ::Playerbot::V2::WorldMountPace::Ok(s, ai, now_ms))
     {
         float wx = t.x, wy = t.y;
         bool on_map = same_map;
@@ -779,6 +783,7 @@ bool RejoinTravelFar(BotSnapshotView const& s, BotAI& ai, BotIntentEmitter& emit
             rr.mount_ms = now_ms ? now_ms : 1u;
             if (emit.mount_appropriate())
             {
+                ::Playerbot::V2::WorldMountPace::Note(s, ai, now_ms, ::Playerbot::V2::WorldMountPace::Rejoin);
                 ai.set_last_rule_fired("idle:rejoin_mount");
                 return true;
             }
@@ -1160,7 +1165,7 @@ bool InviteNearbyPlayerGate(BotSnapshotView const& s, BotAI&,
     if (s.level() < 25) return false;
     if (!s.is_alive() || s.in_combat() || s.is_casting()) return false;
     if (s.raw().movement.is_mounted) return false;
-    if (s.raw().identity.rest_bonus_xp != 0) return false;
+    if (s.raw().identity.in_rest_area) return false;
     return true;
 }
 
@@ -1201,10 +1206,146 @@ bool InviteNearbyPlayerFire(BotSnapshotView const& s, BotAI& ai,
     return false;
 }
 
+// ---------- idle:quest_party_invite ----------
+// Playerbot.World.QuestParties: a free world bot with an open group quest (QuestEntry flags bit5: "[Group]", or an elite to kill
+// out in the world) asks a free bot standing near it, of its level, to group up, as a player shouts for help with an elite quest.
+// The group is a pickup group (Fleet/PickupGroups.h: 10 to 20 minutes, breaks up away from players); ingroup:share_quest hands
+// the quest to the mate and the mate's ingroup:share_quest_accept takes it. Before idle:invite_nearby_player, without its
+// level-25 floor: group quests start at level 10.
+uint32 OpenGroupQuest(BotSnapshotView const& s)
+{
+    for (auto const& q : s.raw().quest_log.quests)
+    {
+        if (q.state == 1 || q.unachievable || q.unturnable) continue;
+        if (!(q.flags & 0x20) || (q.flags & 0x18)) continue;
+        if (int(q.level) > int(s.level()) + 3) continue;   // a quest far above the bot waits until it has grown into it
+        return q.quest_id;
+    }
+    return 0;
+}
+
+// [quest_party_why]: for the free world bots that hold an open group quest, once a minute each, what kept them from asking; logged
+// every 10 minutes. "asked" = an invite went out, "no_mate" = no free bot of its level within 40 y.
+namespace QuestPartyWhy {
+constexpr char const* kReasons[] = { "asked", "no_mate", "in_group", "busy", "combat", "mounted", "rest_area" };
+constexpr size_t kCount = sizeof(kReasons) / sizeof(kReasons[0]);
+std::atomic<uint32> g_counts[kCount];
+std::atomic<uint32> g_flush_ms{ 0 };
+
+void Count(BotAI& ai, size_t why, uint32 now_ms)
+{
+    if (ai.quest_party_why_ms != 0 && now_ms - ai.quest_party_why_ms < 60000u)
+        return;
+    ai.quest_party_why_ms = now_ms ? now_ms : 1u;
+    g_counts[why].fetch_add(1, std::memory_order_relaxed);
+    uint32 last = g_flush_ms.load(std::memory_order_relaxed);
+    if (last == 0)
+    {
+        g_flush_ms.compare_exchange_strong(last, now_ms ? now_ms : 1u, std::memory_order_relaxed);
+        return;
+    }
+    if (now_ms - last < 10u * 60u * 1000u || !g_flush_ms.compare_exchange_strong(last, now_ms, std::memory_order_relaxed))
+        return;
+    std::string text;
+    for (size_t i = 0; i < kCount; ++i)
+        text += Trinity::StringFormat("{}{}={}", i ? " " : "", kReasons[i], g_counts[i].exchange(0, std::memory_order_relaxed));
+    TC_LOG_INFO("playerbot.v2", "[quest_party_why] bot-minutes with an open group quest in the last 10 min: {}", text);
+}
+} // namespace QuestPartyWhy
+
+bool QuestPartyInviteGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, uint32)
+{
+    if (!Services::Config().world_quest_parties()) return false;
+    if (Pool::IsScenarioBot(s.bot_id())) return false;
+    if (!s.raw().owner_guid.IsEmpty()) return false;
+    if (Services::Owners().GetOwner(s.raw().bot_id).account_id != 0) return false;
+    if (!s.is_alive()) return false;
+    if (OpenGroupQuest(s) == 0) return false;
+    uint32 const now_ms = GameTime::GetGameTimeMS();
+    if (s.in_group() || s.has_group_invite()) { QuestPartyWhy::Count(ai, 2, now_ms); return false; }
+    if (s.in_battleground() || s.is_in_instance()) { QuestPartyWhy::Count(ai, 3, now_ms); return false; }
+    if (s.in_combat() || s.is_casting()) { QuestPartyWhy::Count(ai, 4, now_ms); return false; }
+    if (s.raw().movement.is_mounted) { QuestPartyWhy::Count(ai, 5, now_ms); return false; }
+    // A town or an inn: nobody shouts for an elite there. The resting flag, not the rested pool: the pool stays after the bot leaves
+    // town, and nearly every bot that was logged out has one, so the pool kept this rule from firing (one ask in a 4-stage run).
+    if (s.raw().identity.in_rest_area) { QuestPartyWhy::Count(ai, 6, now_ms); return false; }
+    return true;
+}
+
+bool QuestPartyInviteFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, BotIntentEmitter& emit, uint32)
+{
+    uint32 const quest = OpenGroupQuest(s);
+    if (!quest) return false;
+    uint32 const now_ms = GameTime::GetGameTimeMS();
+    float bx, by, bz; s.position(bx, by, bz);
+    NearbyUnit const* best = nullptr;
+    float best_d2 = 40.0f * 40.0f;
+    for (auto const& u : s.raw().combat.nearby_friends)
+    {
+        if (u.guid.IsCreature() || u.entry != 0 || u.guid == s.raw().guid) continue;
+        if (u.is_in_group || !u.victim.IsEmpty()) continue;
+        if (!Services::Registry().has(u.guid.GetCounter())) continue;   // bots only: a player is never pulled in by a bot
+        if (Pool::IsScenarioBot(u.guid.GetCounter())) continue;
+        if (Services::Owners().GetOwner(u.guid.GetCounter()).account_id != 0) continue;   // a player's companion or alt
+        int const dlvl = int(u.level) - int(s.level());
+        if (dlvl > 3 || dlvl < -3) continue;
+        if (ai.action_recently_tried(BotAI::ActionKind::InviteOther, u.guid.GetCounter(), now_ms)) continue;
+        float const dx = u.x - bx, dy = u.y - by, dz = u.z - bz;
+        float const d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 >= best_d2) continue;
+        best_d2 = d2;
+        best = &u;
+    }
+    if (!best)
+    {
+        QuestPartyWhy::Count(ai, 1, now_ms);
+        return false;
+    }
+    QuestPartyWhy::Count(ai, 0, now_ms);
+    emit.invite_to_group(best->guid);
+    ai.note_action_retry(BotAI::ActionKind::InviteOther, best->guid.GetCounter(), now_ms);
+    ai.set_last_rule_fired("idle:quest_party_invite");
+    TC_LOG_INFO("playerbot.v2", "[quest_party] {} asks {} to group up for quest {}", s.name(), best->guid.GetCounter(), quest);
+    return true;
+}
+
+// ---------- idle:area_trigger_enter ----------
+// The bot stands in an area trigger an open exploration objective of its quest log asks for (BotSnapshot inside_quest_areatrigger):
+// it says so as a client does on walking in, CMSG_AREA_TRIGGER through API::enter_area_trigger, and HandleAreaTriggerOpcode gives the
+// credit. Without it no bot ever finished an exploration objective, its player's companions included (The Jasperlode Mine 76, twinwtf
+// Discord 2026-12-11). Once per trigger per 5 s while the objective stays open (BotAI::ActionKind::QuestAreaTrigger).
+bool AreaTriggerEnterGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, uint32 now_ms)
+{
+    uint32 const trigger = s.inside_quest_areatrigger();
+    return trigger && !ai.action_recently_tried(BotAI::ActionKind::QuestAreaTrigger, trigger, now_ms);
+}
+
+bool AreaTriggerEnterFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, BotIntentEmitter& emit, uint32 now_ms)
+{
+    uint32 const trigger = s.inside_quest_areatrigger();
+    if (!trigger)
+        return false;
+    emit.enter_area_trigger(trigger);
+    ai.note_action_retry(BotAI::ActionKind::QuestAreaTrigger, trigger, now_ms);
+    ai.set_last_rule_fired("idle:area_trigger_enter");
+    TC_LOG_INFO("playerbot.v2", "[quest_areatrigger] {} inside area trigger {} of an open exploration objective", s.name(), trigger);
+    return true;
+}
+
 } // anonymous namespace
 
 void RegisterCoreFlowRules(IdleRuleRegistry& r)
 {
+    {
+        IdleRule rule;
+        rule.name     = "idle:area_trigger_enter";
+        // Above the owner orders (960-994): a companion following its player is in the trigger too, and the owner's follow consumes
+        // the tick. It moves nothing and fires once per trigger per 5 s, so it may run before them.
+        rule.priority = 995;
+        rule.gate     = &AreaTriggerEnterGate;
+        rule.fire     = &AreaTriggerEnterFire;
+        r.register_rule(std::move(rule));
+    }
     {
         IdleRule rule;
         rule.name     = "idle:soak_travel";
@@ -1310,6 +1451,15 @@ void RegisterCoreFlowRules(IdleRuleRegistry& r)
         rule.priority = 830;
         rule.gate     = &InviteNearbyPlayerGate;
         rule.fire     = &InviteNearbyPlayerFire;
+        r.register_rule(std::move(rule));
+    }
+    {
+        IdleRule rule;
+        rule.name     = "idle:quest_party_invite";
+        rule.priority = 831;
+        rule.gate     = &QuestPartyInviteGate;
+        rule.fire     = &QuestPartyInviteFire;
+        rule.min_interval_ms = 5000;
         r.register_rule(std::move(rule));
     }
 }

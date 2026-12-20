@@ -12,7 +12,10 @@
 //                                Added in pass 12 after IdleRule signature was
 //                                extended to thread GroupSnapshotView.
 
+#include <atomic>
+#include <cstring>
 #include <mutex>
+#include "StringFormat.h"
 #include "Bot/IdleRule.h"
 #include "Group/GroupSnapshot.h"
 #include "Bot/BotAI.h"
@@ -20,6 +23,7 @@
 #include "Bot/BotIntentEmitter.h"
 #include "Bot/BotIntent.h"
 #include "Bot/BotTextMgr.h"
+#include "Bot/LiveIdle.h"
 #include "DB2Stores.h"
 #include "World.h"
 #include "Util/ConfigReader.h"
@@ -28,7 +32,11 @@
 #include "Bot/States/MaintainHelpers.h"   // States::ChunkedWalkToward
 #include "Travel/QuestHubDatabase.h"
 #include "Travel/TownNpcIndex.h"
+#include "Travel/ReachMemory.h"
+#include "GameTime.h"
 #include "Bot/TownLife.h"
+#include "Bot/AhLive.h"
+#include "Bot/States/Rules/AhUpgradeCount.h"
 #include "Bot/TownErrand.h"
 #include "Bot/TownErrandConfig.h"
 #include "Bot/ClassicUpkeep.h"
@@ -39,6 +47,7 @@
 #include "Player.h"   // EQUIPMENT_SLOT_MAINHAND for the station-tool swap
 #include "GameObjectData.h"
 #include "ObjectMgr.h"
+#include "Item.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "Fleet/GateDuels.h"
@@ -52,6 +61,7 @@
 #include "Bot/PartyLink.h"
 #include "Bot/BotRegistry.h"
 #include "Bot/BotBridge.h"
+#include "Bot/Gear/BotGearGenerator.h"   // Gear::IsFishingPole
 #include "Fleet/BotPool.h"
 #include "Fleet/OwnerRegistry.h"
 #include "Fleet/WorldPvpConfig.h"
@@ -321,8 +331,8 @@ bool YellLfgGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&,u
     if (s.in_group()) return false;
     if (s.level() < 13) return false;
     if (s.has_owner_character()) return false;
-    // A rested place: the rested pool fills in inns and cities, but a level-60 bot has none, so a capital counts as well.
-    if (s.raw().identity.rest_bonus_xp <= 0 && !::Playerbot::V2::World::IsVanillaCapitalZone(s.zone_id())) return false;
+    // A rested place (an inn or a city: the resting flag; the rested pool stays after the bot leaves town), or a capital.
+    if (!s.raw().identity.in_rest_area && !::Playerbot::V2::World::IsVanillaCapitalZone(s.zone_id())) return false;
     if (ai.personality().verbosity == Verbosity::Silent) return false;
     if (s.is_moving() || s.in_combat() || s.is_casting()) return false;
     if (s.raw().movement.is_mounted) return false;
@@ -396,6 +406,231 @@ bool AmbientSitGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const
 bool AmbientSitFire(BotSnapshotView const&, BotAI&, GroupSnapshotView const&, BotIntentEmitter&, uint32)
 {
     return false;
+}
+
+// ---------- idle:live_sit ----------
+// Playerbot.World.LiveIdle (Bot/LiveIdle.h): a world bot that has stood still SitAfterSec rolls once per standstill and sits down
+// (SitPct) or lies down (SleepPct), as 6 % of the open-world players and 5 % of the capital players on live are sitting when they come
+// into sight. It gets up when it moves or casts (the API stands a sitting or lying bot up first). Its own clock and a priority above the
+// town and rpg errands: the bots that stand longest are the ones lingering at a banker or vendor, and those rules hold the tick then
+// (the first meter run had the roll at priority 90 and it never came).
+bool LiveSitGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, uint32)
+{
+    if (!LiveIdle::Applies(s)) return false;
+    uint32 const now_ms = s.published_at_ms();
+    if (s.is_moving() || !s.is_alive() || s.in_combat())
+    {
+        ai.set_live_still_since_ms(0);
+        return false;
+    }
+    if (ai.live_still_since_ms() == 0)
+    {
+        ai.set_live_still_since_ms(std::max(now_ms, 1u));
+        return false;
+    }
+    uint32 const still_since = ai.live_still_since_ms();
+    if (ai.live_settle_rolled_for_ms() == still_since) return false;
+    if (now_ms < still_since || now_ms - still_since < LiveIdle::Config().sit_after_ms) return false;
+    if (s.is_casting() || s.raw().movement.is_mounted) return false;
+    if (s.in_battleground() || s.is_in_dungeon() || s.is_in_raid() || s.is_in_instance()) return false;
+    if (s.is_underwater() || s.is_swimming()) return false;
+    if (s.raw().social_events.has_duel_request) return false;
+    if (s.enemies_within(30.0f) > 0) return false;
+    if (ai.active_emote_state() != 0) return false;   // holding a pose already
+    if (Classic::IsEating(s) || Classic::IsDrinking(s)) return false;   // already sitting at food or drink
+    return true;
+}
+
+bool LiveSitFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, BotIntentEmitter& emit, uint32)
+{
+    uint32 const still_since = ai.live_still_since_ms();
+    ai.set_live_settle_rolled_for_ms(still_since);   // one roll per standstill
+    LiveIdle::Settle const what = LiveIdle::SettleRoll(s, still_since);
+    if (what == LiveIdle::Settle::Stand)
+        return false;
+    // Lying down only where a player would: a rested area or out in the open, not in a capital's street crowd.
+    bool const lie = what == LiveIdle::Settle::Sleep && !::Playerbot::V2::World::IsVanillaCapitalZone(s.zone_id());
+    if (lie)
+        emit.emit(SetStandStateIntent{3 /*UNIT_STAND_STATE_SLEEP*/});
+    else
+        emit.sit();
+    // One line per bot per standstill, rare by design (SitPct of the 20 s+ stops): INFO so the PC run can count them.
+    TC_LOG_INFO("playerbot.v2", "[live_idle] {} {} after {} s still (zone {})", s.name(), lie ? "lies down" : "sits down",
+                (s.published_at_ms() - still_since) / 1000u, s.zone_id());
+    ai.set_last_rule_fired("idle:live_sit");
+    return true;
+}
+
+// ---------- idle:live_craft ----------
+// Playerbot.World.LiveIdle (Bot/LiveIdle.h CraftConfig): a world bot standing still in a capital crafts a run of one recipe (bandages,
+// cloth bolts, blasting powder) about once an hour, as live players do at the bank and the auction house. The run holds the bot while it
+// lasts (above the town errands, which would walk it off mid-run); moving, a fight or 3 minutes end it. Reagents it lacks are put in the
+// bags once per run, like the station stock of idle:town_errand.
+static bool LiveCraftPlaceOk(BotSnapshotView const& s, BotAI& ai)
+{
+    if (s.in_combat() || !s.is_alive() || s.raw().movement.is_mounted) return false;
+    if (s.in_battleground() || s.is_in_dungeon() || s.is_in_raid() || s.is_in_instance()) return false;
+    if (s.is_underwater() || s.is_swimming()) return false;
+    if (s.raw().social_events.has_duel_request) return false;
+    if (s.enemies_within(30.0f) > 0) return false;
+    if (ai.active_emote_state() != 0) return false;
+    return ::Playerbot::V2::World::IsVanillaCapitalZone(s.zone_id());
+}
+
+// Disenchanting (live capitals: 2.7 casts a player-hour, by 900+ players): an enchanter turns the green weapons and armour in its bags
+// that it can't wear and its skill reaches into dust at the bank, one after another. Real items only, nothing conjured.
+constexpr uint32 kDisenchant = 13262;
+constexpr uint16 kEnchanting = 333;
+
+static InventoryItem const* NextToDisenchant(BotSnapshotView const& s, ObjectGuid skip)
+{
+    if (!s.has_skill(kEnchanting)) return nullptr;
+    uint16 const skill = s.skill_value(kEnchanting);
+    for (InventoryItem const& it : s.bag_items())
+    {
+        if (it.quality != ITEM_QUALITY_UNCOMMON || it.is_quest_item || it.equip_slot != 0xFF || it.guid == skip) continue;
+        if (it.item_class != ITEM_CLASS_WEAPON && it.item_class != ITEM_CLASS_ARMOR) continue;
+        ItemTemplate const* t = sObjectMgr->GetItemTemplate(it.entry);
+        if (!t) continue;
+        ItemDisenchantLootEntry const* de = Item::GetBaseDisenchantLoot(t, it.quality, it.item_level);
+        if (de && de->SkillRequired <= skill)
+            return &it;
+    }
+    return nullptr;
+}
+
+static uint32 CountToDisenchant(BotSnapshotView const& s)
+{
+    uint32 n = 0;
+    ObjectGuid none;
+    if (!NextToDisenchant(s, none)) return 0;
+    uint16 const skill = s.skill_value(kEnchanting);
+    for (InventoryItem const& it : s.bag_items())
+    {
+        if (it.quality != ITEM_QUALITY_UNCOMMON || it.is_quest_item || it.equip_slot != 0xFF) continue;
+        if (it.item_class != ITEM_CLASS_WEAPON && it.item_class != ITEM_CLASS_ARMOR) continue;
+        if (ItemTemplate const* t = sObjectMgr->GetItemTemplate(it.entry))
+            if (ItemDisenchantLootEntry const* de = Item::GetBaseDisenchantLoot(t, it.quality, it.item_level); de && de->SkillRequired <= skill)
+                ++n;
+    }
+    return n;
+}
+
+bool LiveCraftGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, uint32)
+{
+    if (!LiveIdle::Applies(s) || LiveIdle::CraftConfig().batches_per_hour <= 0.0f) return false;
+    uint32 const now_ms = std::max(s.published_at_ms(), 1u);
+    BotAI::LiveCraft& c = ai.live_craft();
+    if (c.left > 0)
+    {
+        // A run in progress holds the tick until it ends.
+        bool const over = s.is_moving() || !LiveCraftPlaceOk(s, ai) || now_ms - c.started_ms > 180000u
+                       || (c.last_cast_ms == 0 && now_ms - c.started_ms > 15000u);   // never got a cast off: no recipe, no stock
+        if (!over) return true;
+        TC_LOG_INFO("playerbot.v2", "[live_craft] {} stops spell {} with {} left", s.name(), c.spell, c.left);
+        c.left = 0;
+        c.next_due_ms = now_ms + LiveIdle::CraftGapMs(s, now_ms);
+        return false;
+    }
+    if (c.next_due_ms == 0)
+    {
+        c.next_due_ms = now_ms + LiveIdle::FirstDueMs(s, now_ms, LiveIdle::CraftConfig().batches_per_hour, 0xF1C7u);   // first sight
+        if (c.next_due_ms == 0) c.next_due_ms = 1;
+        return false;
+    }
+    if (now_ms < c.next_due_ms) return false;
+    uint32 const still_since = ai.live_still_since_ms();   // kept by idle:live_sit's gate (priority 145), checked on every tick
+    if (still_since == 0 || s.is_moving() || now_ms - still_since < LiveIdle::CraftConfig().after_ms) return false;
+    if (s.is_casting() || !LiveCraftPlaceOk(s, ai)) return false;
+    return true;
+}
+
+bool LiveCraftFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, BotIntentEmitter& emit, uint32)
+{
+    uint32 const now_ms = std::max(s.published_at_ms(), 1u);
+    BotAI::LiveCraft& c = ai.live_craft();
+    ai.set_last_rule_fired("idle:live_craft");
+    if (c.left == 0)
+    {
+        uint32 const to_de = CountToDisenchant(s);
+        uint32 const spell = to_de ? kDisenchant : LiveIdle::PickCraftRun(s, now_ms);
+        if (!spell)
+        {
+            c.next_due_ms = now_ms + LiveIdle::CraftGapMs(s, now_ms);   // nothing this bot can make: try again next time
+            return false;
+        }
+        LiveIdle::CraftCfg const& k = LiveIdle::CraftConfig();
+        c = BotAI::LiveCraft{};
+        c.spell = spell;
+        c.left = k.batch_min + uint32(ai.rng().int_range(0, int32(k.batch_max - k.batch_min) + 1));
+        if (spell == kDisenchant)
+            c.left = std::min(c.left, to_de);
+        c.started_ms = now_ms;
+        if (!s.knows_spell(spell))
+            emit.learn_spell(spell);   // the trainer recipe for the bot's skill; the run casts once it lands
+        TC_LOG_INFO("playerbot.v2", "[live_craft] {} crafts spell {} x{} (zone {})", s.name(), spell, c.left, s.zone_id());
+        return true;
+    }
+    if (s.is_casting() || !s.knows_spell(c.spell)) return true;   // the last cast is running, or the recipe is still coming
+    if (c.spell == kDisenchant)
+    {
+        // The item just cast on is still in the bags a few seconds on: the server refused it. Skip it; no item left ends the run.
+        ObjectGuid const skip = (!c.last_item.IsEmpty() && now_ms - c.last_cast_ms > 3000u) ? c.last_item : ObjectGuid::Empty;
+        InventoryItem const* it = NextToDisenchant(s, skip);
+        if (!it || (it->guid == c.last_item && now_ms - c.last_cast_ms <= 3000u))
+        {
+            if (!it)
+            {
+                c.left = 0;
+                c.next_due_ms = now_ms + LiveIdle::CraftGapMs(s, now_ms);
+                return false;
+            }
+            return true;   // the last one is still going to dust
+        }
+        if (!s.is_ready(kDisenchant)) return true;
+        if (emit.cast_on_item(kDisenchant, it->guid))
+        {
+            c.last_cast_ms = now_ms;
+            c.last_item = it->guid;
+            if (--c.left == 0)
+                c.next_due_ms = now_ms + LiveIdle::CraftGapMs(s, now_ms);
+        }
+        return true;
+    }
+    if (!s.has_reagents(c.spell))
+    {
+        if (!c.stocked)
+        {
+            if (s.bag_free_slots() < 2u)
+            {
+                c.left = 0;
+                c.next_due_ms = now_ms + LiveIdle::CraftGapMs(s, now_ms);
+                return false;
+            }
+            bool all = true;
+            if (SpellInfo const* si = sSpellMgr->GetSpellInfo(c.spell, DIFFICULTY_NONE))
+                for (uint8 r = 0; r < MAX_SPELL_REAGENTS; ++r)
+                    if (si->Reagent[r] > 0 && si->ReagentCount[r] > 0)
+                        all &= emit.give_item(uint32(si->Reagent[r]), uint16(std::min<uint32>(uint32(si->ReagentCount[r]) * c.left, 200u)));
+            c.stocked = all;   // a full intent queue retries next tick
+            return true;
+        }
+        if (c.last_cast_ms != 0)
+        {
+            c.left = 0;   // ran out part-way: the run is over
+            c.next_due_ms = now_ms + LiveIdle::CraftGapMs(s, now_ms);
+            return false;
+        }
+        return true;   // the stock is on its way
+    }
+    if (!s.is_ready(c.spell)) return true;
+    if (emit.cast(c.spell))
+    {
+        c.last_cast_ms = now_ms;
+        if (--c.left == 0)
+            c.next_due_ms = now_ms + LiveIdle::CraftGapMs(s, now_ms);
+    }
+    return true;
 }
 
 // ---------- idle:look_at_npc ----------
@@ -474,8 +709,16 @@ bool AmbientEmoteGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView con
     // display rather than a living city. Now: Normal+ (so Silent/Terse
     // still stay quiet). Cadence varies by personality so Chatty bots
     // emote more often than Normal.
+    if (LiveIdle::Applies(s))
+    {
+        // Live mode: any place, any temper, at the live rate (one-shot emotes about 1.2 per player-hour on live).
+        if (s.is_moving() || s.in_combat() || s.is_casting() || !s.is_alive()) return false;
+        if (s.raw().movement.is_mounted || s.raw().social_events.has_duel_request) return false;
+        if (s.in_battleground() || s.is_in_dungeon() || s.is_in_raid()) return false;
+        return LiveIdle::EmoteDue(s, ai, s.published_at_ms());
+    }
     if (ai.personality().verbosity < Verbosity::Normal) return false;
-    if (s.raw().identity.rest_bonus_xp <= 0) return false;
+    if (!s.raw().identity.in_rest_area) return false;   // in an inn or a city (the rested pool stays after the bot leaves town)
     if (s.is_moving() || s.in_combat() || s.is_casting()) return false;
     if (s.raw().movement.is_mounted) return false;
     if (s.raw().social_events.has_duel_request) return false;
@@ -493,6 +736,13 @@ bool AmbientEmoteFire(BotSnapshotView const& s, BotAI& ai,
                       BotIntentEmitter& emit, uint32)
 {
     const uint32 now_ms = s.published_at_ms();
+    if (LiveIdle::Applies(s))
+    {
+        emit.emit(PerformEmoteIntent{LiveIdle::PickEmote(s, now_ms), ObjectGuid::Empty});
+        ai.set_last_ambient_emote_ms(std::max(now_ms, 1u));
+        ai.set_last_rule_fired("idle:ambient_emote");
+        return true;
+    }
     // Pool expanded 2026-05-21: 3=wave, 4=bow, 34=cheer, 39=flex, 66=hug,
     // 113=love, 25=point ("window shopping"), 16=talk (chat to NPCs/
     // bystanders), 21=shy. Mixed-personality pool — humans browse
@@ -557,6 +807,7 @@ bool AmbientEmoteFire(BotSnapshotView const& s, BotAI& ai,
 bool AmbientStateEmoteGate(BotSnapshotView const& s, BotAI& ai,
                            GroupSnapshotView const&, uint32)
 {
+    if (LiveIdle::Applies(s)) return false;   // live: nobody dances; lying down is idle:ambient_sit's roll
     if (ai.personality().verbosity < Verbosity::Normal) return false;
     if (!s.is_alive()) return false;
     if (s.is_moving() || s.in_combat() || s.is_casting()) return false;
@@ -605,6 +856,7 @@ bool AmbientStateEmoteFire(BotSnapshotView const& s, BotAI& ai,
 bool FidgetGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const& g, uint32)
 {
     if (!Services::Config().behavior_fidget()) return false;
+    if (LiveIdle::Applies(s)) return false;   // live players standing still never hop (stand jumps p75 = 0); emotes come from ambient_emote
     if (!s.is_alive() || s.in_combat() || s.is_casting() || s.is_moving()) return false;
     if (s.raw().movement.is_mounted) return false;
     if (s.in_battleground() || s.is_in_dungeon() || s.is_in_raid()) return false;
@@ -885,6 +1137,8 @@ static bool RealPlayerWithin(BotSnapshotView const& s, float yards)
 static bool PlayerNudgeDue(BotSnapshotView const& s, TE::State& st, uint32 now_ms)
 {
     auto const& c = TE::Cfg();
+    // AhLikeLive: at the auction house players stand shoulder to shoulder; a bot there is not shooed off by one.
+    if (st.kind == TE::Kind::Auction && V2::AhLive::Cfg().enabled) { st.near_player_ms = 0; return false; }
     if (!RealPlayerWithin(s, c.nudge_yards)) { st.near_player_ms = 0; return false; }
     if (st.near_player_ms == 0) { st.near_player_ms = now_ms ? now_ms : 1u; return false; }
     return now_ms - st.near_player_ms >= c.nudge_ms;
@@ -1000,6 +1254,434 @@ bool MailboxFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, 
     return true;
 }
 
+// ---------- idle:fishing ----------
+// A free world bot that likes fishing (Playerbot.World.FishingShare percent of the bots, always the same ones) and stands by water it
+// can fish in now and then stops for a while: the pole goes in its hand, it casts toward the water (the API turns it there), waits for
+// the splash, reels the catch in (UseObject on its bobber: GameObject::Use rolls the catch, the API puts it in the bags) and casts
+// again. When the session ends the weapon goes back on. Only where its skill reaches the zone's (Classic: no catch below it), not with
+// a quest to do, not grouped, not with an enemy within 30 y. The pole holds the main hand off the gear rules (station_prop).
+constexpr uint32 kFishMinMs = 3u * 60u * 1000u, kFishSpanMs = 5u * 60u * 1000u;     // a session: 3 to 8 minutes
+constexpr uint32 kFishRestMinMs = 20u * 60u * 1000u, kFishRestSpanMs = 20u * 60u * 1000u;   // then 20 to 40 minutes before the next
+constexpr uint32 kFishRecastMs = 2500u;
+
+static bool LikesFishing(BotSnapshotView const& s)
+{
+    return ::Playerbot::LikesFishing(s.bot_id(), Services::Config().world_fishing_share());   // the builder picks the same bots
+}
+
+static bool FishingPoleInHand(BotSnapshotView const& s)
+{
+    return s.raw().inventory.equipped.size() > EQUIPMENT_SLOT_MAINHAND
+        && ::Playerbot::V2::Gear::IsFishingPole(s.equipped(EQUIPMENT_SLOT_MAINHAND).entry);
+}
+
+static InventoryItem const* FishingPoleInBags(BotSnapshotView const& s)
+{
+    for (auto const& it : s.raw().inventory.bag_items)
+        if (::Playerbot::V2::Gear::IsFishingPole(it.entry))
+            return &it;
+    return nullptr;
+}
+
+static bool EnemyNear(BotSnapshotView const& s, float yards)
+{
+    float bx, by, bz;
+    s.position(bx, by, bz);
+    for (auto const& u : s.nearby_enemies())
+        if (u.hp > 0 && !u.untargetable && std::hypot(u.x - bx, u.y - by) <= yards)
+            return true;
+    return false;
+}
+
+// Why a bot that likes fishing is not fishing, the first that applies; nullptr when nothing stops it. need_water: the water must be in
+// front of it now (a session), not only known nearby (the walk there).
+static char const* FishingBlock(BotSnapshotView const& s, bool need_water)
+{
+    FishingState const& f = s.fishing();
+    if (!Services::Config().world_fishing() || !f.cast_spell) return "no_cast";
+    if (s.has_owner_character() || s.in_group() || s.is_in_instance() || s.in_battleground()) return "busy";
+    if (!s.is_alive() || s.in_combat() || s.recently_in_combat(5000) || s.hp_pct() < 60) return "combat";
+    if (s.has_actionable_quest()) return "quest";
+    if (!FishingPoleInHand(s) && !FishingPoleInBags(s)) return "no_pole";
+    if (EnemyNear(s, 30.0f)) return "enemy";
+    if (need_water && !f.water && f.bobber.IsEmpty()) return f.spot ? "walk" : "no_water";
+    if (need_water && !f.zone_ok) return "zone_low";   // only known where the bot stands: checked at the water, not on the way
+    return nullptr;
+}
+
+// The conditions a session needs to go on (or start).
+static bool CanFishHere(BotSnapshotView const& s)
+{
+    return FishingBlock(s, true) == nullptr;
+}
+
+// [fishing_why]: for the bots that like fishing and reach the fishing rules, once a minute each, what kept them from fishing; logged
+// every 10 minutes. Tells a run with no fishing at all whether the bots never stood by water, were questing, or lacked the skill.
+namespace FishWhy {
+constexpr char const* kReasons[] = { "fishing", "rest", "no_cast", "busy", "combat", "quest", "no_pole", "enemy", "walk", "no_water",
+    "zone_low", "walk_gave_up", "pole_bought", "pole_too_long", "pole_no_way" };
+constexpr size_t kCount = sizeof(kReasons) / sizeof(kReasons[0]);
+std::atomic<uint32> g_counts[kCount];
+std::atomic<uint32> g_flush_ms{ 0 };
+
+void Note(char const* why)
+{
+    for (size_t i = 0; i < kCount; ++i)
+        if (std::strcmp(kReasons[i], why) == 0)
+        {
+            g_counts[i].fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+}
+
+void MaybeFlush(uint32 now_ms)
+{
+    uint32 last = g_flush_ms.load(std::memory_order_relaxed);
+    if (last == 0)
+    {
+        g_flush_ms.compare_exchange_strong(last, now_ms ? now_ms : 1u, std::memory_order_relaxed);
+        return;
+    }
+    if (now_ms - last < 10u * 60u * 1000u || !g_flush_ms.compare_exchange_strong(last, now_ms, std::memory_order_relaxed))
+        return;
+    std::string text;
+    for (size_t i = 0; i < kCount; ++i)
+        text += Trinity::StringFormat("{}{}={}", i ? " " : "", kReasons[i], g_counts[i].exchange(0, std::memory_order_relaxed));
+    TC_LOG_INFO("playerbot.v2", "[fishing_why] bot-minutes in the last 10 min: {}", text);
+}
+
+// Once a minute per bot.
+void Count(BotAI& ai, char const* why, uint32 now_ms)
+{
+    BotAI::FishSession& fs = ai.fish_session();
+    if (fs.why_ms != 0 && now_ms - fs.why_ms < 60000u)
+        return;
+    fs.why_ms = now_ms ? now_ms : 1u;
+    Note(why);
+    MaybeFlush(now_ms);
+}
+} // namespace FishWhy
+
+bool FishingGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, uint32 now_ms)
+{
+    BotAI::FishSession const& fs = ai.fish_session();
+    bool const in_session = fs.until_ms != 0;
+    if (in_session)
+    {
+        FishWhy::Count(ai, "fishing", now_ms);
+        return true;   // the fire either fishes on or ends the session (the weapon goes back on)
+    }
+    if (!LikesFishing(s)) return false;
+    if (int32(now_ms - fs.next_ms) < 0)
+    {
+        FishWhy::Count(ai, "rest", now_ms);
+        return false;
+    }
+    char const* why = FishingBlock(s, true);
+    if (why)
+    {
+        if (std::strcmp(why, "walk") != 0)   // idle:fishing_walk counts its own
+            FishWhy::Count(ai, why, now_ms);
+        return false;
+    }
+    return true;
+}
+
+bool FishingFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, BotIntentEmitter& emit, uint32 now_ms)
+{
+    BotAI::FishSession& fs = ai.fish_session();
+    FishingState const& f = s.fishing();
+    uint32 const h = uint32((uint64(s.bot_id()) * 2654435761ull) ^ (uint64(now_ms / 60000u) * 40503ull));
+    if (fs.until_ms == 0)
+    {
+        uint32 const why_ms = fs.why_ms;
+        fs = BotAI::FishSession{};
+        fs.why_ms = why_ms;
+        fs.until_ms = now_ms + kFishMinMs + h % kFishSpanMs;
+        if (!fs.until_ms) fs.until_ms = 1u;
+        TC_LOG_INFO("playerbot.v2", "[fishing] {} starts fishing for {} s (map {} zone {})", s.name(), (fs.until_ms - now_ms) / 1000u,
+            s.map_id(), s.zone_id());
+    }
+
+    // The end: the time is up or the spot no longer fits (a quest came up, an enemy, a fight). The weapon goes back where the pole
+    // was; a slot holding the pole means the hand was empty, nothing to put back.
+    if (int32(now_ms - fs.until_ms) >= 0 || !CanFishHere(s))
+    {
+        if (FishingPoleInHand(s) && fs.pole_bag != 0xFF)
+            for (auto const& it : s.raw().inventory.bag_items)
+                if (it.bag == fs.pole_bag && it.slot == fs.pole_slot && !::Playerbot::V2::Gear::IsFishingPole(it.entry))
+                {
+                    emit.equip_item(it.bag, it.slot, EQUIPMENT_SLOT_MAINHAND);
+                    break;
+                }
+        TC_LOG_INFO("playerbot.v2", "[fishing] {} stops fishing after {} casts", s.name(), fs.casts);
+        uint32 const rest = kFishRestMinMs + (h >> 9) % kFishRestSpanMs;
+        uint32 const why_ms = fs.why_ms;
+        fs = BotAI::FishSession{};
+        fs.why_ms = why_ms;
+        fs.next_ms = now_ms + rest;
+        ai.set_last_rule_fired("idle:fishing_end");
+        return false;   // the rest of the cascade runs this tick
+    }
+
+    ai.station_prop_extend(now_ms);   // the pole stays in the hand: the gear rules leave the main hand alone
+    if (s.raw().movement.is_mounted)
+    {
+        emit.dismount();
+        ai.set_last_rule_fired("idle:fishing");
+        return true;
+    }
+    if (!FishingPoleInHand(s))
+    {
+        if (InventoryItem const* pole = FishingPoleInBags(s))
+            if (emit.equip_item(pole->bag, pole->slot, EQUIPMENT_SLOT_MAINHAND))
+            {
+                fs.pole_bag = pole->bag;
+                fs.pole_slot = pole->slot;
+                fs.pole_guid = pole->guid.GetCounter();
+            }
+        ai.set_last_rule_fired("idle:fishing_pole");
+        return true;
+    }
+    if (!f.bobber.IsEmpty() && f.bobber_ready)
+    {
+        emit.use_game_object(f.bobber);
+        ai.set_last_rule_fired("idle:fishing_reel");
+        return true;
+    }
+    if (!f.bobber.IsEmpty() || s.is_casting() || now_ms - fs.cast_ms < kFishRecastMs)
+    {
+        ai.set_last_rule_fired("idle:fishing_wait");
+        return true;   // the line is in the water: hold still
+    }
+    if (!f.water)
+        return false;
+    if (emit.cast(f.cast_spell))
+    {
+        fs.cast_ms = now_ms;
+        ++fs.casts;
+    }
+    ai.set_last_rule_fired("idle:fishing_cast");
+    return true;
+}
+
+// ---------- idle:fishing_walk ----------
+// A bot that likes fishing, is free for it and has no water in front of it walks to the shore of the nearest water that holds fish
+// (the builder's FishingState::spot: a fishing pool's spawn point within 150 y, the dry navmesh 8-16 y from it). There idle:fishing
+// (above this rule) finds the water and starts the session. A walk that takes more than 3 minutes, or ends at a shore with no water to
+// cast into, is given up and the bot rests as after a session, so it never paces between a shore and its quest.
+constexpr uint32 kFishWalkMaxMs = 3u * 60u * 1000u;
+constexpr uint32 kFishWalkGiveUpRestMs = 10u * 60u * 1000u;
+
+// A walk that finds no way on gives up only after 30 s of that: right after a login or a teleport the tiles around the bot
+// are still loading and the first paths fail (stress3fix 12-09: pole walks gave up in waves of 30-40 as a batch logged in).
+static bool FishWalkBlocked(BotAI::FishSession& fs, uint32 now_ms)
+{
+    if (fs.move_fail_ms == 0)
+    {
+        fs.move_fail_ms = now_ms ? now_ms : 1u;
+        return false;
+    }
+    return now_ms - fs.move_fail_ms >= 30000u;
+}
+
+static void FishWalkGiveUp(BotSnapshotView const& s, BotAI& ai, uint32 now_ms, char const* why)
+{
+    BotAI::FishSession& fs = ai.fish_session();
+    TC_LOG_DEBUG("playerbot.v2", "[fishing] {} gives up the walk to the water ({})", s.name(), why);
+    fs.walk_ms = 0;
+    fs.move_fail_ms = 0;
+    fs.next_ms = now_ms + kFishWalkGiveUpRestMs;
+    FishWhy::Note("walk_gave_up");
+}
+
+bool FishingWalkGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, uint32 now_ms)
+{
+    BotAI::FishSession& fs = ai.fish_session();
+    if (fs.until_ms != 0 || !LikesFishing(s) || int32(now_ms - fs.next_ms) < 0)
+        return false;
+    FishingState const& f = s.fishing();
+    if (f.water || !f.spot || FishingBlock(s, false) != nullptr)
+    {
+        fs.walk_ms = 0;   // at the water, or the walk no longer fits: it starts afresh next time
+        return false;
+    }
+    if (fs.walk_ms != 0 && now_ms - fs.walk_ms >= kFishWalkMaxMs)
+    {
+        FishWalkGiveUp(s, ai, now_ms, "too long");
+        return false;
+    }
+    return true;
+}
+
+bool FishingWalkFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, BotIntentEmitter& emit, uint32 now_ms)
+{
+    BotAI::FishSession& fs = ai.fish_session();
+    FishingState const& f = s.fishing();
+    float bx, by, bz;
+    s.position(bx, by, bz);
+    if (std::hypot(f.spot_x - bx, f.spot_y - by) <= 2.5f)
+    {
+        if (!s.is_moving())
+        {
+            // At the shore and still no water to cast into (the builder looks again once the bot stood here a scan): a pool's shore
+            // that faces only a sliver of water. Rest rather than stand here.
+            if (fs.walk_ms != 0 && now_ms - fs.walk_ms >= 2u * BotAI::kFishScanMs)
+                FishWalkGiveUp(s, ai, now_ms, "no water at the shore");
+            ai.set_last_rule_fired("idle:fishing_walk");
+            return true;
+        }
+    }
+    if (fs.walk_ms == 0)
+    {
+        fs.walk_ms = now_ms ? now_ms : 1u;
+        TC_LOG_DEBUG("playerbot.v2", "[fishing] {} walks {:.0f} y to the water at ({:.1f},{:.1f},{:.1f})", s.name(),
+            std::hypot(f.spot_x - bx, f.spot_y - by), f.spot_x, f.spot_y, f.spot_z);
+    }
+    FishWhy::Count(ai, "walk", now_ms);
+    if (s.is_moving() || emit.move_to(f.spot_x, f.spot_y, f.spot_z) || emit.move_already_emitted(f.spot_x, f.spot_y, f.spot_z)
+        || States::ChunkedWalkToward(s, ai, emit, f.spot_x, f.spot_y, f.spot_z, "idle:fishing_walk", now_ms))
+    {
+        fs.move_fail_ms = 0;
+        ai.set_last_rule_fired("idle:fishing_walk");
+        return true;
+    }
+    if (FishWalkBlocked(fs, now_ms))
+        FishWalkGiveUp(s, ai, now_ms, "no way there");
+    return false;
+}
+
+// ---------- idle:live_fish_walk ----------
+// Playerbot.World.LiveIdle: in a capital the walk to the water (idle:fishing_walk, priority 132) sits under the town errands, so no
+// capital bot ever fished (live: 1.5 casts a player-hour there). A bot that likes fishing takes the same walk from a capital street
+// LiveIdle::CapitalFishPerHour times an hour, above the errands, to water within kCapitalFishYards (the live bobber spots in
+// Bot/BotSnapshotBuilder.cpp FishWater); idle:fishing (135, above the errands too) runs the session there.
+constexpr float kCapitalFishYards = 250.0f;
+
+bool LiveFishWalkGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const& g, uint32 now_ms)
+{
+    if (!LiveIdle::Applies(s) || LiveIdle::CapitalFishPerHour() <= 0.0f) return false;
+    if (!::Playerbot::V2::World::IsVanillaCapitalZone(s.zone_id())) return false;
+    uint32 const now = std::max(now_ms, 1u);
+    if (ai.live_fish_due_ms() == 0)
+    {
+        ai.set_live_fish_due_ms(std::max(now + LiveIdle::FirstDueMs(s, now, LiveIdle::CapitalFishPerHour(), 0xF15Cu), 1u));   // first sight
+        return false;
+    }
+    if (ai.fish_session().until_ms != 0)
+    {
+        ai.set_live_fish_due_ms(now + LiveIdle::CapitalFishGapMs(s, now));   // fishing now: the next trip after a gap
+        return false;
+    }
+    if (int32(now - ai.live_fish_due_ms()) < 0) return false;
+    FishingState const& f = s.fishing();
+    float bx, by, bz;
+    s.position(bx, by, bz);
+    if (!f.spot || std::hypot(f.spot_x - bx, f.spot_y - by) > kCapitalFishYards)
+    {
+        ai.set_live_fish_due_ms(now + 5u * 60u * 1000u);   // no water near this street: look again later
+        return false;
+    }
+    if (!FishingWalkGate(s, ai, g, now))
+    {
+        if (ai.fish_session().walk_ms == 0 && int32(now - ai.fish_session().next_ms) < 0)
+            ai.set_live_fish_due_ms(now + LiveIdle::CapitalFishGapMs(s, now));   // the walk gave up: the next trip after a gap
+        return false;
+    }
+    return true;
+}
+
+bool LiveFishWalkFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const& g, BotIntentEmitter& emit, uint32 now_ms)
+{
+    if (ai.fish_session().walk_ms == 0)
+        TC_LOG_INFO("playerbot.v2", "[live_fish] {} walks to the water from the street (zone {})", s.name(), s.zone_id());
+    return FishingWalkFire(s, ai, g, emit, now_ms);
+}
+
+// ---------- idle:fishing_buy_pole ----------
+// A bot that likes fishing and has no pole (a bot set up before the setup grant, or whose bags were full then) buys one, as a
+// player does: the builder names the nearest vendor on its map within 800 y that sells one for gold and is not hostile
+// (FishingState::pole_*); the bot walks there and buys the cheapest pole it sells. Only when nothing else keeps it from fishing
+// (free, no quest to do, no enemy near) and it has the money. A walk over 5 minutes is given up for 30 minutes.
+constexpr uint32 kPoleWalkMaxMs = 5u * 60u * 1000u;
+constexpr uint32 kPoleGiveUpRestMs = 30u * 60u * 1000u;
+
+bool FishingBuyPoleGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, uint32 now_ms)
+{
+    BotAI::FishSession& fs = ai.fish_session();
+    if (fs.until_ms != 0 || !LikesFishing(s) || int32(now_ms - fs.next_ms) < 0)
+        return false;
+    FishingState const& f = s.fishing();
+    char const* why = FishingBlock(s, false);
+    if (f.has_pole || f.pole_item == 0 || !why || std::strcmp(why, "no_pole") != 0 || s.gold() < int32(f.pole_price))
+    {
+        fs.buy_walk_ms = 0;
+        return false;
+    }
+    if (fs.buy_ms != 0 && now_ms - fs.buy_ms < 60000u)
+        return false;
+    if (fs.buy_walk_ms != 0 && now_ms - fs.buy_walk_ms >= kPoleWalkMaxMs)
+    {
+        TC_LOG_DEBUG("playerbot.v2", "[fishing] {} gives up the walk to the pole vendor {}", s.name(), f.pole_vendor_entry);
+        fs.buy_walk_ms = 0;
+        fs.next_ms = now_ms + kPoleGiveUpRestMs;
+        FishWhy::Note("pole_too_long");
+        return false;
+    }
+    return true;
+}
+
+bool FishingBuyPoleFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, BotIntentEmitter& emit, uint32 now_ms)
+{
+    BotAI::FishSession& fs = ai.fish_session();
+    FishingState const& f = s.fishing();
+    float bx, by, bz;
+    s.position(bx, by, bz);
+    // Where the vendor stands (the builder's live position once the bot is within 40 y, its spawn point before that).
+    float const tx = f.pole_vendor_x, ty = f.pole_vendor_y, tz = f.pole_vendor_z;
+    if (fs.buy_walk_ms == 0)
+    {
+        fs.buy_walk_ms = now_ms ? now_ms : 1u;
+        TC_LOG_DEBUG("playerbot.v2", "[fishing] {} walks {:.0f} y to buy a fishing pole (vendor {})", s.name(),
+            std::hypot(tx - bx, ty - by), f.pole_vendor_entry);
+    }
+    if (std::hypot(tx - bx, ty - by) <= 4.0f && std::fabs(tz - bz) <= 4.0f)
+    {
+        if (f.pole_vendor_guid.IsEmpty())
+        {
+            // At the spawn point and the vendor not found yet (the builder looks every build this close): wait; the walk's
+            // 5-minute limit ends it if the vendor never turns up.
+            ai.set_last_rule_fired("idle:fishing_buy_pole");
+            return true;
+        }
+        if (s.is_moving())
+            emit.stop_movement();
+        emit.vendor_buy_by_entry(f.pole_vendor_guid, f.pole_item, 1);
+        fs.buy_ms = now_ms ? now_ms : 1u;
+        fs.buy_walk_ms = 0;
+        FishWhy::Note("pole_bought");
+        TC_LOG_INFO("playerbot.v2", "[fishing] {} buys a fishing pole ({}) from vendor {} for {} copper", s.name(), f.pole_item,
+            f.pole_vendor_entry, f.pole_price);
+        ai.set_last_rule_fired("idle:fishing_buy_pole");
+        return true;
+    }
+    if (s.is_moving() || emit.move_to(tx, ty, tz) || emit.move_already_emitted(tx, ty, tz)
+        || States::ChunkedWalkToward(s, ai, emit, tx, ty, tz, "idle:fishing_buy_pole", now_ms))
+    {
+        fs.move_fail_ms = 0;
+        ai.set_last_rule_fired("idle:fishing_buy_pole");
+        return true;
+    }
+    if (!FishWalkBlocked(fs, now_ms))
+        return false;   // no way on yet: other rules run, the walk tries again next tick
+    TC_LOG_DEBUG("playerbot.v2", "[fishing] {} finds no way to the pole vendor {}", s.name(), f.pole_vendor_entry);
+    fs.move_fail_ms = 0;
+    fs.buy_walk_ms = 0;
+    fs.next_ms = now_ms + kPoleGiveUpRestMs;
+    FishWhy::Note("pole_no_way");
+    return false;
+}
+
 // ---------- idle:town_errand ----------
 // A capital's residents go about their business (Bot/TownErrand.h): each runs to a real place anywhere in the city (the auction house,
 // the bank, its class trainer, the inn, a mailbox, the flight master, a vendor, a craft station, now and then the city gate), stops
@@ -1026,6 +1708,7 @@ static uint32 PlaceCap(TE::Kind k)
     if (k == TE::Kind::Inn) return std::max<uint32>(1u, c.inn_cap);
     if (k == TE::Kind::Mailbox) return std::max<uint32>(1u, c.mailbox_cap);
     if (k == TE::Kind::Exit) return c.spot_cap * 4u;   // a road: the bots leaving by it walk straight through
+    if (k == TE::Kind::Auction && V2::AhLive::Cfg().enabled) return V2::AhLive::Cfg().spot_cap;   // live: a crowd at the counter
     return c.spot_cap;
 }
 
@@ -1048,13 +1731,16 @@ static void TownDests(BotSnapshotView const& s, float bx, float by, float bz, st
 {
     auto const& c = TE::Cfg();
     bool const need_vendor = HasGreyJunkItem(s) || (s.lowest_equipped_durability_pct() < 100 && s.gold() > 0);
+    bool const has_mail = s.has_drainable_mail();
     // Stormwind stands on layers 20 y and more apart, joined only by steep faces (Fleet/CityLayer.h): a place on another layer is not
     // an errand.
     constexpr float kLayerYards = 18.0f;
+    bool const ah_live = V2::AhLive::Cfg().enabled;
     ::Playerbot::V2::Travel::TownNpcIndex::Instance().ForEachNear(s.map_id(), bx, by, c.radius, [&](::Playerbot::V2::Travel::TownNpc const& n)
     {
         if (!n.usable_by(s.is_alliance()) || std::fabs(n.z - bz) > kLayerYards) return;
         uint32 const f = n.npc_flags;
+        if (ah_live && (f & UNIT_NPC_FLAG_AUCTIONEER)) return;   // the pass below
         TE::Kind k = TE::Kind::None;
         float boost = 1.0f;
         if (f & UNIT_NPC_FLAG_AUCTIONEER) k = TE::Kind::Auction;
@@ -1068,10 +1754,27 @@ static void TownDests(BotSnapshotView const& s, float bx, float by, float bz, st
         if (k == TE::Kind::None) return;
         out.push_back({ k, n.spawn_id, n.entry, n.x, n.y, n.z, TE::BaseWeight(k) * boost, 0u, n.orientation });
     });
+    // AhLikeLive: the auction house draws from the whole city. Orgrimmar stands on terraces from z -20 to z 75 joined by ramps, its
+    // auctioneers at z 20 in the Valley of Strength, and its valleys lie 300 to 450 y from them: the layer and radius rules above hid
+    // the auction house from most of the city (2-9% of Orgrimmar's bots at it against 17% in Stormwind and 28% on live). Here the
+    // height is no reason to leave it out; a place the path checks have found no walk to from around here is (Travel/ReachMemory.h:
+    // Stormwind's unjoined layers fail the path gate's cliff test once or twice and are then skipped for every bot standing there).
+    if (ah_live)
+    {
+        uint32 const now_ms = GameTime::GetGameTimeMS();
+        float const reach = std::max(c.radius, V2::AhLive::Cfg().reach_yards);
+        ::Playerbot::V2::Travel::TownNpcIndex::Instance().ForEachNear(s.map_id(), bx, by, reach, [&](::Playerbot::V2::Travel::TownNpc const& n)
+        {
+            if (!(n.npc_flags & UNIT_NPC_FLAG_AUCTIONEER) || !n.usable_by(s.is_alliance())) return;
+            if (::Playerbot::V2::Travel::ReachMemory::Instance().KnownUnreachable(s.map_id(), bx, by, n.x, n.y, now_ms)) return;
+            out.push_back({ TE::Kind::Auction, n.spawn_id, n.entry, n.x, n.y, n.z, TE::BaseWeight(TE::Kind::Auction), 0u, n.orientation });
+        });
+    }
     ::Playerbot::V2::Travel::TownNpcIndex::Instance().ForEachMailboxNear(s.map_id(), bx, by, c.radius, [&](::Playerbot::V2::Travel::TownNpc const& n)
     {
         if (std::fabs(n.z - bz) > kLayerYards) return;
-        out.push_back({ TE::Kind::Mailbox, n.spawn_id, 0u, n.x, n.y, n.z, TE::BaseWeight(TE::Kind::Mailbox) });
+        // Mail waiting (an auction bought, a piece won): the mailbox is where the bot goes next, as a player would.
+        out.push_back({ TE::Kind::Mailbox, n.spawn_id, 0u, n.x, n.y, n.z, TE::BaseWeight(TE::Kind::Mailbox) * (has_mail ? 5.0f : 1.0f) });
     });
     // The craft stations (anvil, forge, cooking fire, loom, moonwell) the town's gameobjects carry: a bot stops
     // there to work like a player does — but only a bot with the trade for it, so the smith at the anvil is a
@@ -1154,7 +1857,20 @@ static bool TakeErrand(BotSnapshotView const& s, TE::State& st, TE::Dest const& 
     if      (d.kind == TE::Kind::Mailbox) ring = 2.5f;
     else if (d.kind == TE::Kind::Exit)    ring = 3.0f + float(slot % 6u) * 1.5f;
     else if (TE::IsCraftKind(d.kind))     ring = 2.8f + float(slot % 3u) * 0.7f;   // right at the anvil: two smiths share the fire
-    TE::StandPoint(d.x, d.y, bx, by, ring, slot, st.tx, st.ty, d.orientation);
+    if (d.kind == TE::Kind::Auction && V2::AhLive::Cfg().enabled)
+    {
+        // where live players stand: a tight crowd 1.4-4.4 y in front of the auctioneer, in a cone off its facing (AhLive.h)
+        uint64 h = s.bot_id() * 0x9E3779B97F4A7C15ull ^ (uint64(now_ms) << 17) ^ slot;
+        auto next = [&h] { h ^= h >> 33; h *= 0xFF51AFD7ED558CCDull; h ^= h >> 33; return float(h >> 40) / float(1u << 24); };
+        float dist = 0.f, off = 0.f;
+        float const ud = next(), ua = next(), us = next();
+        V2::AhLive::LiveStandSpot(ud, ua, us, dist, off);
+        float const face = d.orientation >= 0.0f ? d.orientation : std::atan2(by - d.y, bx - d.x);
+        st.tx = d.x + std::cos(face + off) * dist;
+        st.ty = d.y + std::sin(face + off) * dist;
+    }
+    else
+        TE::StandPoint(d.x, d.y, bx, by, ring, slot, st.tx, st.ty, d.orientation);
     st.tz = d.z;
     st.phase = 1;
     st.phase_start_ms = now_ms;
@@ -1165,6 +1881,21 @@ static bool TakeErrand(BotSnapshotView const& s, TE::State& st, TE::Dest const& 
     return true;
 }
 
+// Goods a live player would take to the auction house (the same items idle:ah_post_surplus lists): level 25+, an unbound trade-good
+// stack or an unbound green/blue/purple piece, and room for another auction.
+static bool HasAhGoods(BotSnapshotView const& s)
+{
+    if (s.level() < 25) return false;
+    if (s.raw().auction.auctions_owned.size() >= V2::AhLive::Cfg().max_listings) return false;
+    for (auto const& it : s.raw().inventory.bag_items)
+    {
+        if (it.guid.IsEmpty() || it.is_quest_item || it.stats.is_soulbound || it.stats.bonding == 1) continue;
+        if (it.item_class == 7 && it.count > 1) return true;                     // trade goods
+        if (it.quality >= 2 && it.quality <= 4 && it.count == 1) return true;    // gear and the like
+    }
+    return false;
+}
+
 // Choose the next place and claim a stand slot there. False when the city offers nothing.
 static bool PickErrand(BotSnapshotView const& s, BotAI& ai, TE::State& st, uint32 now_ms)
 {
@@ -1173,8 +1904,13 @@ static bool PickErrand(BotSnapshotView const& s, BotAI& ai, TE::State& st, uint3
     std::vector<TE::Dest> dests;
     dests.reserve(64);
     TownDests(s, bx, by, bz, dests);
+    // AhLikeLive: a bot with goods to sell (loot greens, gathered mats) has come to town for the auction house, as live players do; that
+    // trip comes before its time in town is up (the open-world sellers the world spawner brings in, Fleet/WorldBotSpawner.cpp).
+    bool const sell_due = V2::AhLive::Cfg().enabled && Services::Config().economy_bot_auctions_enabled()
+        && int32(now_ms - st.next_ah_sell_ms) >= 0 && HasAhGoods(s)
+        && std::any_of(dests.begin(), dests.end(), [](TE::Dest const& d) { return d.kind == TE::Kind::Auction; });
     // Out of its town time a bot only leaves; with no gate known it keeps to the errands rather than wander on the spot.
-    bool const leaving = !TownTime(s, ai, now_ms)
+    bool const leaving = !sell_due && !TownTime(s, ai, now_ms)
         && std::any_of(dests.begin(), dests.end(), [](TE::Dest const& d) { return d.kind == TE::Kind::Exit; });
     if (leaving)
         std::erase_if(dests, [](TE::Dest const& d) { return d.kind != TE::Kind::Exit; });
@@ -1187,6 +1923,17 @@ static bool PickErrand(BotSnapshotView const& s, BotAI& ai, TE::State& st, uint3
     uint64 const bot = s.bot_id();
     uint32 const map = s.map_id();
     auto full = [&](TE::Dest const& d) { return TE::Spots::Get().Full(TE::Spots::PlaceKey(map, d.x, d.y), bot, now_ms, PlaceCap(d.kind)); };
+    // Only the auction house is ever listed past the errand radius (TownDests, AhLikeLive): the pick weighs it out to its own reach.
+    float const pick_radius = V2::AhLive::Cfg().enabled ? std::max(TE::Cfg().radius, V2::AhLive::Cfg().reach_yards) : TE::Cfg().radius;
+    // AhLikeLive: a bot that comes to town with goods to sell (loot greens, gathered mats) goes to the auction house first, as live
+    // players do; at most once in 15 minutes, and only while it has room for more auctions and an auction house has room for it.
+    if (!leaving && sell_due
+        && std::any_of(dests.begin(), dests.end(), [&](TE::Dest const& d) { return d.kind == TE::Kind::Auction && !full(d); }))
+    {
+        st.next_ah_sell_ms = now_ms + 15u * 60u * 1000u;
+        std::erase_if(dests, [](TE::Dest const& d) { return d.kind != TE::Kind::Auction; });
+        ::Playerbot::NoteAhSellTrip();
+    }
     // Home now (10 minutes in this city, not bound here): the next errand is an inn with room, where idle:homebind binds the
     // hearthstone. The walk to the innkeeper (idle:walk_to_innkeeper_rebind) leaves a capital's residents to this. Every inn full:
     // the usual errands, and the inn next time.
@@ -1198,10 +1945,26 @@ static bool PickErrand(BotSnapshotView const& s, BotAI& ai, TE::State& st, uint3
     // their way there count), the steering stops, so the fill cannot over-shoot and the crowd at a place keeps rotating.
     if (!leaving)
     {
+        // AhLikeLive: the auction house keeps its live share of the city's bots, spread over its spots (cells of auctioneers).
+        uint32 ah_want = 0;
+        if (V2::AhLive::Cfg().enabled)
+        {
+            std::vector<uint64> cells;
+            for (TE::Dest const& d : dests)
+                if (d.kind == TE::Kind::Auction)
+                {
+                    uint64 const c = TE::Spots::PlaceKey(map, d.x, d.y);
+                    if (std::find(cells.begin(), cells.end(), c) == cells.end()) cells.push_back(c);
+                }
+            auto const& ac = V2::AhLive::Cfg();
+            ah_want = V2::AhLive::CellTarget(V2::AhLive::CapitalCounts::Get().Of(s.zone_id()), uint32(cells.size()), ac.share_pct,
+                                             ac.fixture, ac.spot_cap);
+        }
         std::vector<TE::Dest> under;
         for (TE::Dest const& d : dests)
         {
             uint32 want = TE::FixtureTarget(TE::Cfg(), d.kind);
+            if (d.kind == TE::Kind::Auction && V2::AhLive::Cfg().enabled) want = ah_want;
             if (!want) continue;
             uint64 const place = TE::Spots::PlaceKey(map, d.x, d.y);
             if (TE::Spots::Get().Count(place, now_ms) >= std::min(want, PlaceCap(d.kind))) continue;
@@ -1210,13 +1973,13 @@ static bool PickErrand(BotSnapshotView const& s, BotAI& ai, TE::State& st, uint3
         }
         if (!under.empty())
         {
-            int const k = TE::Pick(under, bx, by, TE::Cfg().radius, st.recent, float(ai.rng().unit()),
+            int const k = TE::Pick(under, bx, by, pick_radius, st.recent, float(ai.rng().unit()),
                                    [](TE::Dest const&) { return false; });
             if (k >= 0 && TakeErrand(s, st, under[size_t(k)], leaving, now_ms))
                 return true;
         }
     }
-    int const k = TE::Pick(dests, bx, by, TE::Cfg().radius, leaving ? TE::Recent{} : st.recent, float(ai.rng().unit()), full);
+    int const k = TE::Pick(dests, bx, by, pick_radius, leaving ? TE::Recent{} : st.recent, float(ai.rng().unit()), full);
     if (k < 0) return false;
     return TakeErrand(s, st, dests[size_t(k)], leaving, now_ms);
 }
@@ -1435,7 +2198,10 @@ static void CraftUse(BotSnapshotView const& s, BotAI& ai, BotIntentEmitter& emit
     // silent — push the station's own tradeskill kit (anvil clang, pot, loom) to earshot once a beat.
     if (uint32 const kit = TE::SoundKitFor(TE::Cfg(), st.kind))
         emit.emit(PlaySoundIntent{ kit });
-    if (TE::Cfg().craft_cast)
+    // Live mode: nobody cooks at a capital's fires on live (0.3 casts an hour against our ~40 from the fixture cook); the bot only stands
+    // there, and may sit down by the fire (idle:live_sit).
+    bool const live_cookfire = st.kind == TE::Kind::Cookfire && LiveIdle::Applies(s);
+    if (TE::Cfg().craft_cast && !live_cookfire)
         if (uint32 const spell = PickCraftSpell(s, st.focus_type, st.kind))
         {
             if (s.has_reagents(spell))
@@ -1480,7 +2246,9 @@ static void CraftUse(BotSnapshotView const& s, BotAI& ai, BotIntentEmitter& emit
                 // Once per visit either way: a recipe already in the book is why the pick came
                 // back empty (grey-capped or on cooldown) — nothing to teach it then.
                 st.recipe_given = s.knows_spell(recipe) ? true : emit.learn_spell(recipe);
-    if (!st.work_emote)
+    // Live mode: a player at a station casts the recipe (the cast above) or just stands; nobody holds a crouch or hammer loop
+    // (live capture 12-12: 78 of our Orgrimmar bots crouched at the cookfires in 20 minutes).
+    if (!st.work_emote && !LiveIdle::Applies(s))
         if (uint32 const e = TE::WorkEmoteFor(st.kind))
         {
             emit.perform_emote(e);
@@ -1498,7 +2266,7 @@ static void FidgetAt(BotSnapshotView const& s, BotAI& ai, BotIntentEmitter& emit
     {
         if (u.is_player || u.entry != st.entry || std::hypot(u.x - st.nx, u.y - st.ny) > 15.0f) continue;
         emit.face_target(u.guid);
-        if (ai.rng().chance(0.5))
+        if (ai.rng().chance(0.5) && LiveIdle::NpcGestureOk(s, now_ms))
         {
             static constexpr uint32 kTalk[] = { EMOTE_ONESHOT_TALK, EMOTE_ONESHOT_TALK, EMOTE_ONESHOT_QUESTION, EMOTE_ONESHOT_POINT };
             emit.perform_emote(kTalk[ai.rng().int_range(0, int32(std::size(kTalk)))], u.guid);
@@ -1536,7 +2304,7 @@ static void ArriveErrand(BotSnapshotView const& s, BotAI& ai, BotIntentEmitter& 
                 emit.repair_all(u.guid);
                 ai.note_action_retry(BotAI::ActionKind::Repair, low, now_ms);
             }
-            if (ai.rng().chance(0.4))
+            if (ai.rng().chance(0.4) && LiveIdle::NpcGestureOk(s, now_ms))
             {
                 static constexpr uint32 kTalk[] = { EMOTE_ONESHOT_TALK, EMOTE_ONESHOT_TALK, EMOTE_ONESHOT_BOW, EMOTE_ONESHOT_QUESTION, EMOTE_ONESHOT_POINT };
                 emit.perform_emote(kTalk[ai.rng().int_range(0, int32(std::size(kTalk)))], u.guid);
@@ -1551,6 +2319,8 @@ static void ArriveErrand(BotSnapshotView const& s, BotAI& ai, BotIntentEmitter& 
     if (lmax > lmin)
         linger += uint32(ai.rng().int_range(0, int32((lmax - lmin) / 100u) + 1)) * 100u;
     if (st.kind == TE::Kind::Exit || st.kind == TE::Kind::Mailbox) linger /= 2u;   // a look out of the gate, a letter posted
+    if (st.kind == TE::Kind::Auction && V2::AhLive::Cfg().enabled)
+        linger = V2::AhLive::StayMs(float(ai.rng().unit()));   // live: 5 s .. 4 min at the auctioneer, median 50 s
     st.phase = 2;
     st.phase_start_ms = now_ms;
     st.linger_until_ms = now_ms + linger;
@@ -1856,11 +2626,24 @@ bool GateChallengeFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView co
 // Playerbot.World.Questing = 0: a bot of the world levels by killing, so with no mob of its level in reach it walks to the nearest place
 // where such mobs stand (World::FindGrindSpotNear; the mobs themselves are taken by the usual engage rule, which runs below this one).
 // Within 30 yd of the spot, or with a mob to fight in reach, it yields: the local wander and the engage rule do the rest.
+// The bot is casting the mount its grind walk summoned (within the 3 s cast and a little slack).
+bool GrindMountCasting(BotSnapshotView const& s, BotAI const& ai)
+{
+    return s.is_casting() && ai.last_long_walk_mount_ms() != 0 && s.published_at_ms() - ai.last_long_walk_mount_ms() < 5000u;
+}
+
 bool GrindRoamGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, uint32 now_ms)
 {
     if (Services::Config().world_questing() || !s.is_free_world_bot()) return false;
-    if (!s.is_alive() || s.in_combat() || s.is_casting() || s.hp_pct() < 60) return false;
-    if (s.is_in_instance() || s.is_in_dungeon() || s.in_battleground() || s.raw().movement.is_mounted) return false;
+    if (!s.is_alive() || s.in_combat() || s.hp_pct() < 60) return false;
+    // Casting: only the mount this rule's walk just summoned (ChunkedWalkToward's MountLongWalks), which the rule holds still for. Any
+    // other rule moving the bot meanwhile broke the 3 s summon: grindmove r1 had 396 long-walk summons an hour and ~5% of 40+ bots
+    // mounted (idle:wander's next hop interrupted them).
+    if (s.is_casting() && !GrindMountCasting(s, ai)) return false;
+    if (s.is_in_instance() || s.is_in_dungeon() || s.in_battleground() || s.on_transport()) return false;
+    // Mounted: only a bot that rode off on this rule's walk (ChunkedWalkToward's MountLongWalks mount) goes on riding it; before, the
+    // mount it had just summoned shut this rule out, the bot stood mounted until the 45 s dismount and then walked the rest.
+    if (s.raw().movement.is_mounted && (!Services::Config().world_grind_move_on_ms() || ai.last_long_walk_mount_ms() == 0)) return false;
     // A capital is no grinding ground, except for a bot idle:town_errand has just walked out to the gate (the gate spot can lie in the
     // capital's zone, the Gates of Stormwind do).
     if (V2::World::IsVanillaCapitalZone(s.zone_id()) && int32(ai.town_errand().leave_until_ms - now_ms) <= 0) return false;
@@ -1872,6 +2655,7 @@ bool GrindRoamGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&
         if (u.level > lvl + 4u || u.hp_pct() < 50 || u.victim != ObjectGuid::Empty) continue;
         if (V2::ShareMobs::LeaveMob(s, u)) continue;   // a real player's: not ours to fight
         if (V2::ShareMobs::LeaveElite(s, u)) continue;   // elites and rares are left to players
+        ai.set_grind_spot_idle_since_ms(0);   // the spot still has work: GrindMoveOn's clock starts again once it has none
         return false;   // something to fight in reach: the engage rule takes it
     }
     return true;
@@ -1879,27 +2663,62 @@ bool GrindRoamGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&
 
 bool GrindRoamFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, BotIntentEmitter& emit, uint32)
 {
+    if (GrindMountCasting(s, ai))
+    {
+        ai.set_last_rule_fired("idle:grind_roam");   // hold still: the mount summon finishes, then the walk goes on mounted
+        V2::World::g_grind_mount_holds.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
     float bx, by, bz;
     s.position(bx, by, bz);
     float gx = 0.f, gy = 0.f, gz = 0.f;
-    // A spot a real player is working is skipped for the next one (Playerbot.World.ShareMobs).
-    uint64 const seed = s.guid().GetCounter();
-    bool found = false;
-    for (uint32 attempt = 0; attempt < 4 && !found; ++attempt)
-    {
-        if (!V2::World::FindGrindSpotNear(s.is_alliance(), s.map_id(), bx, by, s.level(), seed + attempt * 7919u, 700.0f, gx, gy, gz))
-            return false;
-        found = !V2::ShareMobs::SpotTaken(s, gx, gy);
-    }
-    if (!found)
-        return false;
-    if (std::hypot(gx - bx, gy - by) <= 30.0f)
-        return false;
     uint32 const now = s.published_at_ms();
+    // Playerbot.World.GrindMoveOnSec: the bot's spot is picked with a salt it bumps to move on. Without it a bot kept one spot for good
+    // (the pick hangs on its guid alone) and, once the spot was cleared, wandered 25 y hops there until the mobs came back: idle:wander
+    // was the top rule of open-world bots on every run (deathfix r2-r5: 27-40 of ~200). Live players walk on to the next pack.
+    uint32 const move_on_ms = Services::Config().world_grind_move_on_ms();
+    float min_yards = 0.0f;
+    bool moved_on = false;
+    for (uint32 pass = 0; pass < 2; ++pass)
+    {
+        // A spot a real player is working is skipped for the next one (Playerbot.World.ShareMobs).
+        uint64 const seed = s.guid().GetCounter() + uint64(ai.grind_spot_salt()) * 104729u;
+        bool found = false;
+        for (uint32 attempt = 0; attempt < 4 && !found; ++attempt)
+        {
+            if (!V2::World::FindGrindSpotNear(s.is_alliance(), s.map_id(), bx, by, s.level(), seed + attempt * 7919u, 700.0f, gx, gy, gz, min_yards))
+                break;
+            found = !V2::ShareMobs::SpotTaken(s, gx, gy);
+        }
+        if (!found)
+            return false;
+        if (std::hypot(gx - bx, gy - by) > 30.0f)
+            break;
+        if (s.raw().movement.is_mounted)
+        {
+            emit.dismount();   // rode here: down to fight, as players do
+            ai.set_last_rule_fired("idle:grind_roam");
+            return true;
+        }
+        // At the spot with nothing of its level in reach (the gate saw none): look round a while, then pick another spot, not this one.
+        if (!move_on_ms || pass > 0)
+            return false;
+        if (ai.grind_spot_idle_since_ms() == 0)
+            ai.set_grind_spot_idle_since_ms(now ? now : 1u);
+        if (now - ai.grind_spot_idle_since_ms() < move_on_ms)
+            return false;
+        ai.next_grind_spot();
+        V2::World::g_grind_move_ons.fetch_add(1, std::memory_order_relaxed);
+        min_yards = 60.0f;
+        moved_on = true;
+    }
+    // The idle clock is not cleared by a walk back to the spot: the local wander takes a bot 25 y hops out past the 30 y ring and this
+    // rule walks it back, so clearing it here kept every bot from ever reaching GrindMoveOnSec (grindmove r1: 0 move-ons in an hour).
+    // A mob to fight (the gate) or a new spot clears it.
     if (s.is_moving() || emit.move_to(gx, gy, gz) || emit.move_already_emitted(gx, gy, gz)
         || States::ChunkedWalkToward(s, ai, emit, gx, gy, gz, "idle:grind_roam", now))
     {
-        ai.set_last_rule_fired("idle:grind_roam");
+        ai.set_last_rule_fired(moved_on ? "idle:grind_move_on" : "idle:grind_roam");
         return true;
     }
     return false;
@@ -2061,28 +2880,82 @@ bool ScourgeInvasionFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView 
 }
 
 // ---------- idle:campfire ----------
-// Outdoors at night, a few bots that stand still light a campfire (Basic Campfire, 818); the usual ambient sit does the rest.
+// Now and then a bot that stands still outdoors lights a Basic Campfire, the way players do on live Forever. 45 live captures
+// (1-9 Dec 2026, 66.7 hours) hold 196 campfires that players lit: all the camping Basic Campfire (spell 1307227, object 529161),
+// none of the old Cooking one (818). A quarter were in Stormwind and Orgrimmar (most by the Stormwind gate, Valley of Heroes), most
+// of the rest by a town's inn (Goldshire, Brill, the Crossroads, Refuge Pointe, Freewind Post) or by the road; lit by players of
+// level 6 to 60 (two thirds 30+), a fire burns 15 minutes, nobody lit a second one while in sight, and none were indoors. That is
+// about one fire per player per ten hours, so a bot takes part rarely, in a town or a capital twice as often as in the field, and
+// never lights one where a fire (or any other spell focus) already stands.
+constexpr uint32 kSpellCampfireLive = 1307227;   // Basic Campfire (camping, Tier 1): object 529161, 15 minutes
+constexpr uint32 kSpellCampfireOld = 818;        // Basic Campfire (Cooking), for data without the camping spell
+constexpr uint32 kCampfireWindowMs = 30u * 60u * 1000u;
+constexpr uint32 kCampfirePctTown = 4u;          // of the standing bots in a town or capital, per half hour
+constexpr uint32 kCampfirePctField = 2u;         // of the standing bots in the open, per half hour
+constexpr uint32 kCampfireBotGapMs = 4u * 60u * 60u * 1000u;   // one bot lights at most one fire in four hours
+constexpr float kCampfireClearYards = 12.0f;     // no fire (or forge, or other spell focus) this close
+
+static uint32 CampfireSpell()
+{
+    static uint32 const id = sSpellMgr->GetSpellInfo(kSpellCampfireLive, DIFFICULTY_NONE) ? kSpellCampfireLive
+                           : sSpellMgr->GetSpellInfo(kSpellCampfireOld, DIFFICULTY_NONE) ? kSpellCampfireOld : 0u;
+    return id;
+}
+
+static std::mutex s_campfire_mx;
+static std::unordered_map<uint64, uint32> s_campfire_last_ms;   // bot -> when it last lit one
+
 bool CampfireGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, uint32)
 {
-    if (!TownLifeEnabled()) return false;
+    if (!TownLifeEnabled() || !CampfireSpell()) return false;
     if (!s.is_alive() || s.in_combat() || s.is_casting() || s.has_owner_character() || s.in_group() || s.is_moving()) return false;
     if (s.is_in_instance() || s.is_in_dungeon() || s.in_battleground() || s.raw().movement.is_mounted || s.is_swimming()) return false;
-    if (s.enemies_within(40.0f) > 0 || !s.knows_spell(818u)) return false;
-    int const hour = TimeBreakdown(GameTime::GetGameTime()).tm_hour;
-    if (hour >= 6 && hour < 18) return false;
+    if (s.is_indoors() || s.enemies_within(40.0f) > 0) return false;
     uint32 const now = s.published_at_ms();
-    uint8 lo = 0, hi = 0;
-    if (!::Playerbot::V2::World::VanillaZoneLevelRange(s.zone_id(), lo, hi)) return false;   // outdoors, not in a capital
     if (ai.last_moving_ms() == 0 || now - ai.last_moving_ms() < 30u * 1000u) return false;   // has stood still a while
     if (ai.last_town_show_ms() && now - ai.last_town_show_ms() < 20u * 60u * 1000u) return false;
-    return V2::TownLife::TakesPart(s.bot_id(), 4u, now, 4u, 30u * 60u * 1000u);
+    // A town (an inn's rested area) or a capital, or a levelling zone; not an arena, a battleground's map or a sanctuary of its own.
+    bool const town = s.raw().identity.in_rest_area || ::Playerbot::V2::World::IsVanillaCapitalZone(s.zone_id());
+    uint8 lo = 0, hi = 0;
+    if (!town && !::Playerbot::V2::World::VanillaZoneLevelRange(s.zone_id(), lo, hi)) return false;
+    if (!V2::TownLife::TakesPart(s.bot_id(), 4u, now, town ? kCampfirePctTown : kCampfirePctField, kCampfireWindowMs)) return false;
+    {
+        std::lock_guard<std::mutex> lock(s_campfire_mx);
+        auto const it = s_campfire_last_ms.find(s.bot_id());
+        if (it != s_campfire_last_ms.end() && now - it->second < kCampfireBotGapMs) return false;
+    }
+    float bx, by, bz;
+    s.position(bx, by, bz);
+    for (auto const& o : s.nearby_objects())
+        if (o.go_type == GAMEOBJECT_TYPE_SPELL_FOCUS && std::hypot(o.x - bx, o.y - by) < kCampfireClearYards && std::fabs(o.z - bz) < 6.0f)
+            return false;
+    return true;
 }
 
 bool CampfireFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, BotIntentEmitter& emit, uint32)
 {
-    ai.set_last_town_show_ms(s.published_at_ms());
-    emit.cast(818u);
+    uint32 const now = s.published_at_ms();
+    ai.set_last_town_show_ms(now);
+    {
+        std::lock_guard<std::mutex> lock(s_campfire_mx);
+        s_campfire_last_ms[s.bot_id()] = now ? now : 1u;
+    }
+    uint32 const spell = CampfireSpell();
+    // Bots made before the camping spell came in (or by SetSkill alone) lack it: they learn it here, as a player does from the
+    // Cooking trainer, and a reagent the spell asks for is put in the bags first (the bot's fire is a show, not a craft).
+    auto const& known = s.raw().spellbook.known_spells;
+    if (!std::binary_search(known.begin(), known.end(), spell))
+        emit.learn_spell(spell);
+    if (SpellInfo const* info = sSpellMgr->GetSpellInfo(spell, DIFFICULTY_NONE))
+        for (size_t i = 0; i < info->Reagent.size(); ++i)
+            if (info->Reagent[i] > 0 && info->ReagentCount[i] > 0)
+                emit.give_item(uint32(info->Reagent[i]), uint16(info->ReagentCount[i]));
+    emit.cast(spell);
     V2::TownLife::Counters().campfires.fetch_add(1, std::memory_order_relaxed);
+    float bx, by, bz;
+    s.position(bx, by, bz);
+    TC_LOG_INFO("playerbot.v2", "[campfire] {} L{} lights a Basic Campfire ({}) in zone {} area {} ({:.0f},{:.0f}){}", s.raw().identity.name,
+                uint32(s.level()), spell, s.zone_id(), s.raw().area.area_id, bx, by, s.raw().identity.in_rest_area ? ", rested area" : "");
     ai.set_last_rule_fired("idle:campfire");
     return true;
 }
@@ -2561,6 +3434,26 @@ void RegisterAmbientRules(IdleRuleRegistry& r)
         r.register_rule(std::move(rule));
     }
     {
+        // Playerbot.World.LiveIdle sit / lie roll: above the town errands (139-140), rpg visits (110-135) and the kindness rules
+        // (141-144), below upkeep, quests and travel; it fires once per standstill at most, so it never holds the tick.
+        IdleRule rule;
+        rule.name     = "idle:live_sit";
+        rule.priority = 145;
+        rule.gate     = &LiveSitGate;
+        rule.fire     = &LiveSitFire;
+        r.register_rule(std::move(rule));
+    }
+    {
+        // Playerbot.World.LiveIdle craft run in a capital: just above idle:live_sit, so a run comes before sitting down, and above the town
+        // errands so a lingering bot is not walked off mid-run.
+        IdleRule rule;
+        rule.name     = "idle:live_craft";
+        rule.priority = 146;
+        rule.gate     = &LiveCraftGate;
+        rule.fire     = &LiveCraftFire;
+        r.register_rule(std::move(rule));
+    }
+    {
         // Priority 90 — above ambient_emote (80) so the sit emit fires
         // BEFORE the emote (matches legacy inline order). Fire returns
         // false so subsequent rules still run.
@@ -2682,6 +3575,44 @@ void RegisterAmbientRules(IdleRuleRegistry& r)
         rule.priority = 134;
         rule.gate     = &GateChallengeGate;
         rule.fire     = &GateChallengeFire;
+        r.register_rule(std::move(rule));
+    }
+    {
+        // Fishing above the town errands (133) and the gate shows (134), under the campfire (136): a bot at the water with a free
+        // afternoon fishes instead of running on, and the session holds once it started.
+        IdleRule rule;
+        rule.name     = "idle:fishing";
+        rule.priority = 135;
+        rule.gate     = &FishingGate;
+        rule.fire     = &FishingFire;
+        r.register_rule(std::move(rule));
+    }
+    {
+        // The walk to the water under the town errands (133): a capital resident keeps its errands; out in the world a free bot that
+        // likes fishing goes to the nearest fishing water, where idle:fishing takes over.
+        IdleRule rule;
+        rule.name     = "idle:fishing_walk";
+        rule.priority = 132;
+        rule.gate     = &FishingWalkGate;
+        rule.fire     = &FishingWalkFire;
+        r.register_rule(std::move(rule));
+    }
+    {
+        // Playerbot.World.LiveIdle capital fishing trip: above the town errands (133-140) and the live sit (145), under the craft run (146).
+        IdleRule rule;
+        rule.name     = "idle:live_fish_walk";
+        rule.priority = 144;
+        rule.gate     = &LiveFishWalkGate;
+        rule.fire     = &LiveFishWalkFire;
+        r.register_rule(std::move(rule));
+    }
+    {
+        // A bot that likes fishing and has no pole buys one first (the walk above needs a pole, so the two never compete).
+        IdleRule rule;
+        rule.name     = "idle:fishing_buy_pole";
+        rule.priority = 131;
+        rule.gate     = &FishingBuyPoleGate;
+        rule.fire     = &FishingBuyPoleFire;
         r.register_rule(std::move(rule));
     }
     {

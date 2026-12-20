@@ -6,6 +6,9 @@
 #include "../Services.h"                    // Lifecycle() accessor
 #include "../Fleet/BotIdentityRegistry.h"   // is_bot definition (Services.h fwd-declares)
 #include "../Threading/SnapshotPublisher.h"  // a bot paladin's owner picks
+#include "../Bot/BotAI.h"                    // sent_to_pull: the tank the leader sent to pull
+#include "../Bot/BotRegistry.h"
+#include "../Bot/GroupControl.h"
 #include "Player.h"
 #include "Pet.h"
 #include "Group.h"
@@ -371,6 +374,22 @@ void GroupSnapshotBuilder::NoteDamageTaken(Unit* victim, int32 amount)
     Combat::ClassicHeal::DamageSpikeAdd(g_dmg_spike[vp->GetGUID().GetCounter()], amount, now);
 }
 
+bool GroupSnapshotBuilder::IsSittingWithDrink(Unit const* u)
+{
+    // Every drink makes the drinker sit, so only a sitting unit's auras are looked at.
+    if (!u || !u->IsSitState())
+        return false;
+    for (auto const& [id, app] : u->GetAppliedAuras())
+    {
+        if (!app || !app->GetBase())
+            continue;
+        SpellSpecificType const spec = app->GetBase()->GetSpellInfo()->GetSpellSpecific();
+        if (spec == SPELL_SPECIFIC_FOOD_AND_DRINK || spec == SPELL_SPECIFIC_DRINK)
+            return true;
+    }
+    return false;
+}
+
 std::shared_ptr<GroupSnapshot const> GroupSnapshotBuilder::Build(Player* p, SnapshotVer version)
 {
     if (!p) return {};
@@ -413,6 +432,10 @@ std::shared_ptr<GroupSnapshot const> GroupSnapshotBuilder::Build(Player* p, Snap
             m.max_hp       = static_cast<int32>(mp->GetMaxHealth());
             if (mp->GetMap() && mp->GetMap()->IsDungeon())
             {
+                m.is_drinking = IsSittingWithDrink(mp);
+                if (m.is_bot)
+                    if (BotAI const* ai = Services::Registry().ai(slot.guid.GetCounter()))
+                        m.sent_to_pull = GroupControl::SentPullActive(ai->sent_pull_ms(), GameTime::GetGameTimeMS(), mp->IsInCombat());
                 m.damage_taken_per_s = DamageTakenPerSecond(slot.guid.GetCounter(), GameTime::GetGameTimeMS());
                 m.damage_spike = static_cast<int32>(DamageSpikeOf(slot.guid.GetCounter(), GameTime::GetGameTimeMS()));
             }
