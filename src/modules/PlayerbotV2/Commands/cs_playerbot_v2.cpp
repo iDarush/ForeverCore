@@ -1265,9 +1265,9 @@ public:
         return ok ? true : Refuse(handler);
     }
 
-    // .bot add <class> [tank|healer|dps] [race] [male|female]
+    // .bot add <class> [tank|healer|dps] [race] [male|female] [level]
     static bool HandleBotAdd(ChatHandler* handler, std::string const& class_arg, Optional<std::string> arg2,
-                             Optional<std::string> arg3, Optional<std::string> arg4)
+                             Optional<std::string> arg3, Optional<std::string> arg4, Optional<std::string> arg5)
     {
         Playerbot::BotLanguage::LocalizedHandler localized(handler); handler = localized.Get();   // replies in the player's language
         if (!Playerbot::Services::Initialized())
@@ -1295,16 +1295,17 @@ public:
         uint8 const cls = ParseClass(class_arg);
         if (!cls || !sChrClassesStore.LookupEntry(cls))
         {
-            handler->SendSysMessage("WoW Forever Bots. Usage: .bot add <class> [tank|healer|dps] [race] [male|female]  e.g. .bot add priest healer");
+            handler->SendSysMessage("WoW Forever Bots. Usage: .bot add <class> [tank|healer|dps] [race] [male|female] [level]  e.g. .bot add mage 60");
             return Refuse(handler);
         }
 
-        // The optional words can come in any order: a role, a race, a gender.
+        // The optional words can come in any order: a role, a race, a gender, a level.
         Playerbot::Role role = Playerbot::Role::Unknown;
         uint8 race = 0;
         uint8 gender = uint8(urand(GENDER_MALE, GENDER_FEMALE));
+        uint8 level = 0;
         bool anyClass = false;
-        for (Optional<std::string> const* arg : { &arg2, &arg3, &arg4 })
+        for (Optional<std::string> const* arg : { &arg2, &arg3, &arg4, &arg5 })
         {
             if (!*arg)
                 continue;
@@ -1317,13 +1318,25 @@ public:
             if (word == "male" || word == "m")     { gender = GENDER_MALE; continue; }
             if (word == "female" || word == "f")   { gender = GENDER_FEMALE; continue; }
             if (uint8 const parsed = ParseRace(word); parsed && IsClassicRace(parsed)) { race = parsed; continue; }
-            handler->PSendSysMessage("Don't know '%s': expected tank, healer, dps, a race, male or female.", word.c_str());
+            if (!word.empty() && std::all_of(word.begin(), word.end(), [](unsigned char c) { return std::isdigit(c) != 0; }))
+            {
+                uint32 const maxLevel = sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL);
+                unsigned long const parsedLevel = std::strtoul(word.c_str(), nullptr, 10);
+                if (parsedLevel < 1 || parsedLevel > maxLevel)
+                {
+                    handler->PSendSysMessage("Level must be between 1 and %u.", maxLevel);
+                    return Refuse(handler);
+                }
+                level = uint8(parsedLevel);
+                continue;
+            }
+            handler->PSendSysMessage("Don't know '%s': expected tank, healer, dps, a race, male, female, or a level.", word.c_str());
             return Refuse(handler);
         }
 
         std::string outMsg;
         bool const ok = AddCompanionFor(me, sess, cls, role, race, gender, class_arg, outMsg,
-                                        Playerbot::V2::Fleet::Hire::Grade::None, /*finder*/ false, anyClass);
+                                        Playerbot::V2::Fleet::Hire::Grade::None, /*finder*/ false, anyClass, level);
         if (!outMsg.empty())   // a hired companion that was called instead has said so itself
             handler->SendSysMessage(outMsg.c_str());
         return ok ? true : Refuse(handler);
@@ -1601,7 +1614,7 @@ public:
     static bool AddCompanionFor(Player* me, WorldSession* sess, uint8 cls, Playerbot::Role role, uint8 race, uint8 gender,
                                 std::string const& className, std::string& outMsg,
                                 Playerbot::V2::Fleet::Hire::Grade hireGrade = Playerbot::V2::Fleet::Hire::Grade::None,
-                                bool finder = false, bool anyClass = false)
+                                bool finder = false, bool anyClass = false, uint8 requestedLevel = 0)
     {
         namespace Hire = Playerbot::V2::Fleet::Hire;
         Playerbot::V2::Fleet::HireHooks& hire = Playerbot::V2::Fleet::Hiring();
@@ -1664,7 +1677,7 @@ public:
             hire.SetLoaned(id, getMSTime());
             TC_LOG_INFO("playerbot.v2", "[hire] {} gets {} ({}) from the group finder, lent while it stays in the group", me->GetName(), pick.name, className);
         }
-        Playerbot::Services::Population().QueueCompanionSetup(id, me->GetGUID().GetCounter(), uint8(role));
+        Playerbot::Services::Population().QueueCompanionSetup(id, me->GetGUID().GetCounter(), uint8(role), requestedLevel);
         auto const login = Playerbot::Services::SessionMgr().LoginBot(created.guid);
         if (!login.ok)
         {
